@@ -1,0 +1,37 @@
+%YAML 1.1
+---
+ANONYMOUS:
+  Mesh input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Physics input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Discretization input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Parameters input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Functions input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Solver input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Analysis input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Postprocess input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Mesh:
+    Xprocs: 1
+    Zprocs: 1
+  Analysis:
+    ROL2:
+      General:
+        Output Level: 1
+        Do grad+hessvec check: false
+      Status Test:
+        Iteration Limit: 1
+        Gradient Tolerance: 1.0e-14
+        Step Tolerance: 1.0e-14
+  Postprocess:
+    compute integrated quantities: true
+    Integrated quantities:
+      ENERGY_CONTROL:
+        location: volume
+        integrand: '-(curl(ctrl_current)[x]*E[x]+curl(ctrl_current)[y]*E[y]+curl(ctrl_current)[z]*E[z])'
+      CTRL_SQ:
+        location: volume
+        integrand: 'ctrl_current[x]*ctrl_current[x]+ctrl_current[y]*ctrl_current[y]+ctrl_current[z]*ctrl_current[z]'
+      CTRL_LEFT:
+        location: boundary
+        boundary names: 'left'
+        integrand: 'ctrl_current[x]*ctrl_current[x]+ctrl_current[y]*ctrl_current[y]+ctrl_current[z]*ctrl_current[z]'
+...
