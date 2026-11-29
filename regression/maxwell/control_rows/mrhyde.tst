@@ -36,8 +36,9 @@ for s in range(NSLABS):
     for _ in range(NSP):
       f.write('%.17e\n' % (1.0e-3 * rng.gauss(0.0, 1.0)))
 
-DECKS = ['gradient', 'hessian', 'write', 'reload', 'guard', 'forward', 'rolstoch']
-STOPS = ['guard', 'rolstoch']   # expected to abort
+DECKS = ['gradient', 'hessian', 'write', 'reload', 'guard', 'guard_off', 'forward', 'rolstoch',
+         'init_forward', 'init_adjoint']
+STOPS = ['guard', 'guard_off', 'rolstoch']   # expected to abort
 logs = {}
 for name in DECKS:
   log = 'mrhyde_%s.log' % name
@@ -106,11 +107,20 @@ status += check(dev == 0.0, 'written control = read one on control rows, 0 elsew
 
 G1 = "the control acts outside the Riesz map's blocks"
 status += check(logs['guard'].count(G1) == 2, 'guard stops on both ranks')
+status += check(logs['guard_off'].count(G1) == 2, 'guard stops on a term flat at zero control')
 status += check('[RieszMap] not built' in logs['forward'] and 'Riesz map: analysis type' not in logs['forward'],
                 'forward builds no metric')
 status += check(open('obj_forward.dat').read() == open('obj_gradient.dat').read(),
                 'forward objective = forward+adjoint objective')
 status += check("analysis type 'ROLStoch' applies the metric" in logs['rolstoch'], 'ROLStoch stops')
+
+# At a nonzero initial field, forward (every row a control) and forward+adjoint must see the same field.
+IQ = re.compile(r'Integrated quantities:\s+CTRL_SQ = (\S+)')
+iq = dict((a, [float(v) for v in IQ.findall(logs['init_' + a])]) for a in ('forward', 'adjoint'))
+status += check(len(iq['forward']) > 0 and iq['forward'] == iq['adjoint'],
+                'off the control rows: same integrated quantities as forward')
+status += check(all(same('pinit_forward.field.%d.mm' % t, 'pinit_adjoint.field.%d.mm' % t) for t in range(NSLABS)),
+                'off the control rows: same control files as forward')
 
 if its.opts.clean and not status:
   status += its.call('rm -f mrhyde_*.log riesz.mm *.field.*.mm hess_exact* obj_*.dat')

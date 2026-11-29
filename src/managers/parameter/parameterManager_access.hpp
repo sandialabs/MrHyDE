@@ -78,42 +78,8 @@ Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > ParameterManager<Node>::g
 }
 
 template<class Node>
-Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > ParameterManager<Node>::getDiscretizedParamsDot() {
-  Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > cparamsdot = Teuchos::rcp(new LA_MultiVector(param_owned_map,1));
-  cparamsdot->putScalar(0.0);
-  
-  int index = 0;
-  if (have_dynamic_discretized) {
-    index = dynamic_timeindex;
-  }
-  
-  if (index > 0 && control_params.size() > index+1) {
-    vector_RCP prev = this->fullSlab(index-1, false);
-    this->fillSlab(index);
-    cparamsdot->update(1.0/dynamic_dt,*param_slab,1.0);
-    cparamsdot->update(-1.0/dynamic_dt,*prev,1.0);
-  }
-  return cparamsdot;
-}
-
-template<class Node>
 Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > ParameterManager<Node>::getDiscretizedParamsDotOver() {
-  Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > cparamsdot = Teuchos::rcp(new LA_MultiVector(param_overlapped_map,1));
-  
-  cparamsdot->putScalar(0.0);
-  
-  int index = 0;
-  if (have_dynamic_discretized) {
-    index = dynamic_timeindex;
-  }
-  
-  if (index > 0 && control_params.size() > index+1) {
-    vector_RCP prev = this->fullSlab(index-1, true);
-    this->fillSlab(index);
-    cparamsdot->update(1.0/dynamic_dt,*param_slab_over,1.0);
-    cparamsdot->update(-1.0/dynamic_dt,*prev,1.0);
-  }
-  return cparamsdot;
+  return Teuchos::rcp(new LA_MultiVector(param_overlapped_map,1));
 }
 
 // ========================================================================================

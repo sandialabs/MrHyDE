@@ -181,7 +181,9 @@ void ParameterManager<Node>::setParamMass(Teuchos::RCP<LA_MultiVector> diag,
 template<class Node>
 void ParameterManager<Node>::setControlMap(const Teuchos::RCP<const LA_Map> & map) {
   const Teuchos::RCP<LA_Import> imp = Teuchos::rcp(new LA_Import(param_owned_map, map));
-  // One slab at a time through a single full vector; the rows outside the control hold 0 from here on.
+  // Rows outside the control keep the initial field the slabs hold on the first call.
+  const vector_RCP initial = control_map.is_null() ? control_params[0] : Teuchos::null;
+  // One slab at a time through a single full vector.
   LA_MultiVector full(param_owned_map, 1);
   for (size_t i=0; i<control_params.size(); ++i) {
     this->fromControl(*control_params[i], full);
@@ -193,6 +195,13 @@ void ParameterManager<Node>::setControlMap(const Teuchos::RCP<const LA_Map> & ma
   off_control = Teuchos::rcp(new LA_MultiVector(param_owned_map, 1));
   off_control->putScalar(1.0);
   off_control->doExport(LA_MultiVector(control_map, 1), *to_control, Tpetra::INSERT);
+  if (!initial.is_null()) {
+    off_field = Teuchos::rcp(new LA_MultiVector(param_owned_map, 1));
+    off_field->elementWiseMultiply(1.0, *off_control->getVector(0), *initial, 0.0);
+    Teuchos::Array<typename LA_MultiVector::mag_type> nrm(1);
+    off_field->normInf(nrm());
+    if (nrm[0] == 0.0) { off_field = Teuchos::null; }
+  }
   param_slab_index = -1;
 }
 
@@ -226,26 +235,14 @@ void ParameterManager<Node>::toControl(const LA_MultiVector & full, LA_MultiVect
 // ========================================================================================
 
 template<class Node>
-void ParameterManager<Node>::fromControl(const LA_MultiVector & ctrl, LA_MultiVector & full) const {
+void ParameterManager<Node>::fromControl(const LA_MultiVector & ctrl, LA_MultiVector & full, const bool field) const {
   if (to_control.is_null()) {
     full.assign(ctrl);
     return;
   }
   full.putScalar(0.0);
   full.doExport(ctrl, *to_control, Tpetra::INSERT);
-}
-
-// ========================================================================================
-// ========================================================================================
-
-template<class Node>
-typename ParameterManager<Node>::vector_RCP ParameterManager<Node>::fullSlab(const size_t index, const bool over) const {
-  vector_RCP owned = Teuchos::rcp(new LA_MultiVector(param_owned_map, 1));
-  this->fromControl(*control_params[index], *owned);
-  if (!over) { return owned; }
-  vector_RCP overlapped = Teuchos::rcp(new LA_MultiVector(param_overlapped_map, 1));
-  overlapped->doImport(*owned, *param_importer, Tpetra::ADD);
-  return overlapped;
+  if (field && !off_field.is_null()) { full.update(1.0, *off_field, 1.0); }
 }
 
 // ========================================================================================
@@ -255,7 +252,7 @@ template<class Node>
 bool ParameterManager<Node>::fillSlab(const int index) {
   if (index < 0 || index >= static_cast<int>(control_params.size())) { return false; }
   if (index != param_slab_index) {
-    this->fromControl(*control_params[index], *param_slab);
+    this->fromControl(*control_params[index], *param_slab, true);
     param_slab_over->putScalar(0.0);
     // Without a discretized parameter the maps are placeholders with no importer, and the slab stays 0.
     if (!param_importer.is_null()) { param_slab_over->doImport(*param_slab, *param_importer, Tpetra::ADD); }

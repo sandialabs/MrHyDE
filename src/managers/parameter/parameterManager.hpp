@@ -88,10 +88,7 @@ namespace MrHyDE {
     /** @brief Returns the "over" version of discretized parameters. */
     vector_RCP getDiscretizedParamsOver();
 
-    /** @brief Returns discretized parameter time derivatives. */
-    vector_RCP getDiscretizedParamsDot();
-
-    /** @brief Returns "over" version of time derivatives. */
+    // Zero placeholder for dp/dt: the assembly calls take it, but no physics uses it yet.
     vector_RCP getDiscretizedParamsDotOver();
 
     /** @brief Converts parameters to Sacado AD types and seeds derivatives. */
@@ -181,8 +178,8 @@ namespace MrHyDE {
     // ctrl = full's control rows, or ctrl += them for a gradient, which must vanish off those rows.
     void toControl(const LA_MultiVector & full, LA_MultiVector & ctrl, const bool add) const;
 
-    // full = ctrl on the control rows, 0 on the others.
-    void fromControl(const LA_MultiVector & ctrl, LA_MultiVector & full) const;
+    // full = ctrl on the control rows; on the others 0, or the initial field when field is true.
+    void fromControl(const LA_MultiVector & ctrl, LA_MultiVector & full, const bool field = false) const;
 
     /** @brief Releases stored memory and cleans up data structures. */
     void purgeMemory();
@@ -333,9 +330,6 @@ namespace MrHyDE {
     
   private:
 
-    // Slab index on every owned row, or every overlapped row; a new vector each call.
-    vector_RCP fullSlab(const size_t index, const bool over) const;
-
     // Fills param_slab and param_slab_over with slab index unless they hold it; false if there is no such slab.
     bool fillSlab(const int index);
 
@@ -344,6 +338,7 @@ namespace MrHyDE {
 
     std::vector<vector_RCP> control_params;                    // Stored parameter slabs, on control_map; ROL sees these
     vector_RCP off_control;                                    // 1 on the rows outside control_map
+    vector_RCP off_field;                                      // Initial field on the rows outside control_map; null when it is 0 there
     vector_RCP param_slab, param_slab_over;                    // One slab on every owned / overlapped row
     int param_slab_index = -1;                                 // Slab param_slab holds; -1: refill on next access
 

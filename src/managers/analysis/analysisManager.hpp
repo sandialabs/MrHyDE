@@ -163,7 +163,8 @@ public:
   void writeSolutionToText(string & filename, vector<vector<vector_RCP> > & soln,
                            const bool & only_write_final = false);
 
-  void writeOptVectorToFile(MrHyDE_OptVector & vec, string & filebase);
+  // control: off the control rows a control file holds the initial field, a gradient file 0.
+  void writeOptVectorToFile(MrHyDE_OptVector & vec, string & filebase, const bool control = true);
     
   MrHyDE_OptVector recoverParametersFromFile();
   

@@ -321,7 +321,7 @@ void AnalysisManager::run(std::string &analysis_type) {
     bool writesens = settings_->sublist("Analysis").get<bool>("write gradient to file", false);
     if (writesens) {
       string filebase = settings_->sublist("Analysis").get<string>("gradient storage file", "grad");
-      this->writeOptVectorToFile(sens, filebase);
+      this->writeOptVectorToFile(sens, filebase, false);
     }
   }
   else if (analysis_type == "forward+adjoint") {
@@ -330,7 +330,7 @@ void AnalysisManager::run(std::string &analysis_type) {
     bool writesens = settings_->sublist("Analysis").get<bool>("write gradient to file", false);
     if (writesens) {
       string filebase = settings_->sublist("Analysis").get<string>("gradient storage file", "grad");
-      this->writeOptVectorToFile(sens, filebase);
+      this->writeOptVectorToFile(sens, filebase, false);
     }
   }
   else if (analysis_type == "dry run") {
@@ -1639,7 +1639,7 @@ MrHyDE_OptVector AnalysisManager::recoverParametersFromFile() {
 // ========================================================================================
 // ========================================================================================
 
-void AnalysisManager::writeOptVectorToFile(MrHyDE_OptVector & vec, string & filebase) {
+void AnalysisManager::writeOptVectorToFile(MrHyDE_OptVector & vec, string & filebase, const bool control) {
   // First, scalar parameters
   
   // Does the current vector have scalars?
@@ -1692,11 +1692,11 @@ void AnalysisManager::writeOptVectorToFile(MrHyDE_OptVector & vec, string & file
   // Are they dynamic?
   bool have_dyn_field = vec.haveDynamicField();
   
-  // Files hold every parameter row, zero off the control.
+  // Files hold every parameter row.
   auto writeControlToFile = [&](ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > slab, string & name) {
     if (params_->control_map.is_null()) { solver_->linalg->writeROLVectorToFile(slab, name); return; }
     vector_RCP full = solver_->linalg->getNewParamVector();
-    params_->fromControl(*slab->getVector(), *full);
+    params_->fromControl(*slab->getVector(), *full, control);
     solver_->linalg->writeVectorToFile(full, name);
   };
 
