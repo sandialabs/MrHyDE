@@ -341,6 +341,32 @@ LO LinearAlgebraInterface<Node>::getOwnedLID(const size_t & set, const GO & gid)
 }
 
 // ========================================================================================
+// Tpetra ends each value with std::endl; flushing a string stream does no file I/O.
+// ========================================================================================
+
+template<class MV>
+static void writeDenseToFile(const MV & vec, const std::string & filename) {
+  std::ostringstream text;
+  Tpetra::MatrixMarket::Writer<MV>::writeDense(text,vec);
+  
+  const Teuchos::Comm<int> & comm = *(vec.getMap()->getComm());
+  int ok = 1;
+  if (comm.getRank() == 0) {
+    try {
+      std::ofstream out(filename);
+      out << text.str();
+      out.close();
+      ok = (text && out) ? 1 : 0;
+    }
+    catch (...) {
+      ok = 0;
+    }
+  }
+  Teuchos::broadcast(comm,0,1,&ok);
+  TEUCHOS_TEST_FOR_EXCEPTION(ok == 0,std::runtime_error,"Error: could not write the data file: " + filename);
+}
+
+// ========================================================================================
 // ========================================================================================
 
 template<class Node>
@@ -384,7 +410,7 @@ template<class Node>
 void LinearAlgebraInterface<Node>::writeROLVectorToFile(ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > & vec, string & filename) {
   Teuchos::TimeMonitor localtimer(*writefiletimer);
   
-  Tpetra::MatrixMarket::Writer<LA_MultiVector>::writeDenseFile(filename,vec->getVector());
+  writeDenseToFile(*(vec->getVector()),filename);
 }
 
 // ========================================================================================
@@ -394,7 +420,7 @@ template<class Node>
 void LinearAlgebraInterface<Node>::writeVectorToFile(vector_RCP & vec, string & filename) {
   Teuchos::TimeMonitor localtimer(*writefiletimer);
   
-  Tpetra::MatrixMarket::Writer<LA_MultiVector>::writeDenseFile(filename,*vec);
+  writeDenseToFile(*vec,filename);
 }
 
 // ========================================================================================
