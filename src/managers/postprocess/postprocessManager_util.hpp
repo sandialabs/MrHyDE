@@ -64,7 +64,7 @@ bool PostprocessManager<Node>::useCurrentTimeForDFT(
     "lumped-port source in the same run.");
 
   const ScalarT final_time =
-    settings->sublist("Solver").get<double>("final time", 1.0);
+    settings->sublist("Solver").template get<double>("final time", 1.0);
   const ScalarT source_period = 1.0/carrier_frequency;
   const ScalarT dft_start_time =
     final_time - sinusoidal_dft_cycles*source_period;
