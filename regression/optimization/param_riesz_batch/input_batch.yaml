@@ -196,7 +196,7 @@ ANONYMOUS:
       apply: iterative
       Iterative Settings:
         preconditioner: RefMaxwell
-        xml param file: ../xml/refmaxwell_metric.xml
+        xml param file: ../../maxwell/xml/refmaxwell_metric.xml
         tolerance: 1.0e-10
         strict: true
         slabs per solve: auto

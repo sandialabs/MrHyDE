@@ -37,7 +37,7 @@ ANONYMOUS:
         inner krylov max iters: 100
         inner krylov tol: 1.0e-14
         AMG Settings:
-          xml param file: ../xml/pivot_jacobi.xml
+          xml param file: ../../maxwell/xml/pivot_jacobi.xml
       E:
         preconditioner: RefMaxwell
         inner krylov solver: 'Pseudo Block CG'
@@ -48,6 +48,6 @@ ANONYMOUS:
         hgrad basis order: 1
         hcurl basis order: 1
         RefMaxwell Settings:
-          xml param file: ../xml/refmaxwell_emin.xml
+          xml param file: ../../maxwell/xml/refmaxwell_emin.xml
           'filter SM': true
 ...

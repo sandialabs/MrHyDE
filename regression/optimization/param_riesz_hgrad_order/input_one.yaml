@@ -32,7 +32,7 @@ ANONYMOUS:
       B:
         preconditioner: AMG
         AMG Settings:
-          xml param file: ../xml/pivot_jacobi.xml
+          xml param file: ../../maxwell/xml/pivot_jacobi.xml
       E:
         preconditioner: RefMaxwell
         hgrad basis name: phi_aux
@@ -40,6 +40,9 @@ ANONYMOUS:
         hgrad basis order: 1
         hcurl basis order: 1
         RefMaxwell Settings:
-          xml param file: ../xml/refmaxwell_emin_nodrop.xml   # a positive drop tol leaves a singular coarse matrix on these flat hexes next to PEC
+          xml param file: ../../maxwell/xml/refmaxwell_emin_nodrop.xml   # a positive drop tol leaves a singular coarse matrix on these flat hexes next to PEC
           'filter SM': true
+    Parameter Riesz map:
+      Iterative Settings:
+        hgrad order: 1                 # RefMaxwell's H(grad) at order 1; the default follows the control's order
 ...

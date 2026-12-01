@@ -30,7 +30,7 @@ ANONYMOUS:
       B:
         preconditioner: AMG
         AMG Settings:
-          xml param file: ../xml/pivot_jacobi.xml
+          xml param file: ../../maxwell/xml/pivot_jacobi.xml
       E:
         preconditioner: RefMaxwell
         hgrad basis name: phi_aux
@@ -38,6 +38,6 @@ ANONYMOUS:
         hgrad basis order: 1
         hcurl basis order: 1
         RefMaxwell Settings:
-          xml param file: ../xml/refmaxwell_emin.xml
+          xml param file: ../../maxwell/xml/refmaxwell_emin.xml
           'filter SM': true
 ...
