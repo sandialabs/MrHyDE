@@ -124,8 +124,6 @@ void PostprocessManager<Node>::computeObjective(vector<vector_RCP> &current_soln
     params_kv.push_back(p_dev);
   }
   
-  int numParams = params->num_active_params + params->globalParamUnknowns;
-  
   // Objective function values
   vector<ScalarT> totaldiff(objectives.size(), 0.0);
   const bool check = magnitude_check_active;
@@ -149,8 +147,6 @@ void PostprocessManager<Node>::computeObjective(vector<vector_RCP> &current_soln
       for (size_t grp = 0; grp < assembler->groups[block].size(); ++grp)
       {
         
-        View_Sc1 objsum_dev("obj func sum as scalar on device", numParams + 1);
-        
         auto wts = assembler->groups[block][grp]->wts;
         
         if (!assembler->groups[block][grp]->have_sols)
@@ -173,13 +169,8 @@ void PostprocessManager<Node>::computeObjective(vector<vector_RCP> &current_soln
           }
           Kokkos::atomic_add(&(objsum(0)),tmpval); });
         
-        parallel_for("grp objective", RangePolicy<AssemblyExec>(0, objsum_dev.extent(0)), MRHYDE_LAMBDA(const size_type p) {
-          if (p==0) {
-            objsum_dev(p) = objsum(0);
-          } });
-        
-        auto objsum_host = Kokkos::create_mirror_view(objsum_dev);
-        Kokkos::deep_copy(objsum_host, objsum_dev);
+        auto objsum_host = Kokkos::create_mirror_view(objsum);
+        Kokkos::deep_copy(objsum_host, objsum);
         
         // Update the objective function value
         totaldiff[r] += objectives[r].weight * objsum_host(0);
@@ -253,15 +244,8 @@ void PostprocessManager<Node>::computeObjective(vector<vector_RCP> &current_soln
           }
           Kokkos::atomic_add(&(objsum(0)),tmpval); });
         
-        View_Sc1 objsum_dev("obj func sum as scalar on device", numParams + 1);
-        
-        parallel_for("grp objective", RangePolicy<AssemblyExec>(0, objsum_dev.extent(0)), MRHYDE_LAMBDA(const size_type p) {
-          if (p==0) {
-            objsum_dev(p) = objsum(0);
-          } });
-        
-        auto objsum_host = Kokkos::create_mirror_view(objsum_dev);
-        Kokkos::deep_copy(objsum_host, objsum_dev);
+        auto objsum_host = Kokkos::create_mirror_view(objsum);
+        Kokkos::deep_copy(objsum_host, objsum);
         
         // Update the objective function value
         intresp += objsum_host(0);

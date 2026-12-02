@@ -358,6 +358,7 @@ DFAD PostprocessManager<Node>::computeObjectiveGradParam(const size_t &obj, vect
     }
     else
     {
+      // TODO: one reduceAll per stored step on every call makes an adjoint sweep O(N_t^2) reductions; sum the history once per sweep.
       // Start with t=1 to ignore initial condition
       for (size_t t = 1; t < objectives[obj].objective_times.size(); ++t)
       {
@@ -1070,11 +1071,7 @@ void PostprocessManager<Node>::computeObjectiveGradState(const size_t &set,
 
   params->sacadoizeParams(false);
 
-  int numParams = params->num_active_params + params->globalParamUnknowns;
   size_t block = objectives[obj].block;
-
-  vector<ScalarT> regGradient(numParams);
-  vector<ScalarT> dmGradient(numParams);
 
   typedef typename Node::device_type LA_device;
   typedef typename Node::execution_space LA_exec;
@@ -1232,6 +1229,7 @@ void PostprocessManager<Node>::computeObjectiveGradState(const size_t &set,
     }
     else
     {
+      // TODO: one reduceAll per stored step on every call makes an adjoint sweep O(N_t^2) reductions; sum the history once per sweep.
       // Start with t=1 to ignore initial condition
       for (size_t t = 1; t < objectives[obj].objective_times.size(); ++t)
       {

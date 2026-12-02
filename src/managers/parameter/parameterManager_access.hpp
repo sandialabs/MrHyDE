@@ -272,11 +272,6 @@ vector<Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > > ParameterManager
     upper->putScalar(0.0); 
     upper_over->putScalar(0.0); // TMW: why is this hard-coded??? 
   
-    int numDiscParams = this->getNumParams(4);
-    vector<ScalarT> rLocalLo(numDiscParams);
-    vector<ScalarT> rLocalUp(numDiscParams);
-    vector<ScalarT> rlo(numDiscParams);
-    vector<ScalarT> rup(numDiscParams);
     for (size_t n = 0; n < num_discretized_params; n++) {
       for (size_t i = 0; i < paramNodesOS[n].size(); i++) {
         //int pnode = paramNodesOS[n][i];
