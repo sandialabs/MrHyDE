@@ -59,13 +59,13 @@ def continues(restart, writer, gnorm=True):
 
 # Headers of the two binary files: tag, version, ranks, rank, total rows, its rows, time steps, check, dump id.
 def headers(base):
-  names = ['%s.field.r%d.bin' % (base, r) for r in range(2)]
+  names = ['%s.field/r%d.bin' % (base, r) for r in range(2)]
   if not all(os.path.exists(n) for n in names):
     return []
   return [struct.unpack('<8s8Q', open(n, 'rb').read(72)) for n in names]
 
 # Old outputs would hide a run that wrote nothing.
-status += its.call('rm -f obj_*.dat *.field.*.mm *.field.r*.bin')
+status += its.call('rm -rf obj_*.dat *.field.*.mm *.field *.field.tmp *.field.old')
 
 # ==============================================================================
 # 1. Text files, the default: written and read through rank 0.
@@ -129,7 +129,7 @@ status += check(same('iv_conv', 'iv_opt') and same('iv_fwd', 'iv_conv'),
 status += check(continues('iv_restart', 'iv_opt'), 'initial value: restart from the binary file starts at the last iterate')
 
 if its.opts.clean and not status:
-  status += its.call('rm -f mrhyde_*.log obj_*.dat *.field.*.mm *.field.r*.bin')
+  status += its.call('rm -rf mrhyde_*.log obj_*.dat *.field.*.mm *.field *.field.tmp *.field.old')
 
 # ==============================================================================
 if status == 0: print('Success.')

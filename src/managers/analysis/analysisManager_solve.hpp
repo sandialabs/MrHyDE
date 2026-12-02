@@ -1778,6 +1778,38 @@ void AnalysisManager::writeOptVectorToFile(MrHyDE_OptVector & vec, string & file
 }
 
 // ========================================================================================
+// Each rank removes its own file from dir, then rank 0 removes dir; a missing dir is not an error.
+// ========================================================================================
+
+static string removeParameterDirectory(const Teuchos::Comm<int> & comm, const string & dir) {
+  const string mine = dir + "/r" + std::to_string(comm.getRank()) + ".bin";
+  string msg;
+  if (std::remove(mine.c_str()) != 0 && errno != ENOENT) {
+    msg = "Error: could not remove '" + mine + "': " + std::strerror(errno);
+  }
+  const string err = firstError(comm, msg);
+  if (!err.empty()) {
+    return err;
+  }
+  // Files left by a writer with more ranks have no owner here; rank 0 removes them one by one.
+  if (comm.getRank() == 0 && ::rmdir(dir.c_str()) != 0 && errno != ENOENT) {
+    if (DIR * d = ::opendir(dir.c_str())) {
+      while (const struct dirent * e = ::readdir(d)) {
+        const string entry = e->d_name;
+        if (entry != "." && entry != "..") {
+          std::remove((dir + "/" + entry).c_str());
+        }
+      }
+      ::closedir(d);
+    }
+    if (::rmdir(dir.c_str()) != 0) {
+      msg = "Error: could not remove the directory '" + dir + "': " + std::strerror(errno);
+    }
+  }
+  return firstError(comm, msg);
+}
+
+// ========================================================================================
 // Each rank writes the rows its slabs own, with their global ids; nothing moves between ranks.
 // ========================================================================================
 
@@ -1785,15 +1817,28 @@ void AnalysisManager::writeParametersBinary(MrHyDE_OptVector & vec, const string
   Teuchos::TimeMonitor localtimer(*solver_->linalg->writefiletimer);
   static_assert(sizeof(GO) == sizeof(int64_t), "binary parameter files store 8-byte row ids");
   const Teuchos::Comm<int> & comm = *comm_;
-  const string name = filebase + ".field.r" + std::to_string(comm.getRank()) + ".bin";
-  // Written under a temporary name and renamed once every rank has written, so no half-written file has the real name.
-  const string tmp = name + ".tmp";
+  // Written into a fresh directory that rank 0 renames into place: one rename instead of one per rank, which the file
+  // system serializes on the shared directory. No half-written set has the real name; the set it replaces stays as .old.
+  const string dir = filebase + ".field";
+  const string tmp = dir + ".tmp";
+  const string old = dir + ".old";
+  const string name = tmp + "/r" + std::to_string(comm.getRank()) + ".bin";
   std::vector<ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > > slabs = vec.getField();
 
   long long dump_id = comm.getRank() == 0 ? static_cast<long long>(newParameterDumpId()) : 0;
   Teuchos::broadcast(comm, 0, 1, &dump_id);
 
+  // A .tmp left by an interrupted write goes first.
+  string err = removeParameterDirectory(comm, tmp);
   string msg;
+  if (err.empty() && comm.getRank() == 0 && ::mkdir(tmp.c_str(), 0777) != 0) {
+    msg = "Error: could not create the directory '" + tmp + "': " + std::strerror(errno);
+  }
+  if (err.empty()) {
+    err = firstError(comm, msg);
+  }
+  TEUCHOS_TEST_FOR_EXCEPTION(!err.empty(), std::runtime_error, err);
+
   try {
     const Teuchos::ArrayView<const GO> gids = slabs[0]->getVector()->getMap()->getLocalElementList();
     const std::vector<int64_t> ids(gids.begin(), gids.end());
@@ -1805,7 +1850,7 @@ void AnalysisManager::writeParametersBinary(MrHyDE_OptVector & vec, const string
     header.num_steps = slabs.size();
     header.layout_check = params_->layout_check;
     header.dump_id = static_cast<uint64_t>(dump_id);
-    ParameterFileWriter file(tmp, header, ids);
+    ParameterFileWriter file(name, header, ids);
     std::vector<double> values(ids.size());
     for (size_t t=0; t<slabs.size(); ++t) {
       Teuchos::ArrayRCP<const ScalarT> data = slabs[t]->getVector()->getData(0);
@@ -1821,16 +1866,22 @@ void AnalysisManager::writeParametersBinary(MrHyDE_OptVector & vec, const string
   catch (const std::exception & e) {
     msg = "Error: could not write the parameter file '" + name + "': " + e.what();
   }
-  string err = firstError(comm, msg);
+  err = firstError(comm, msg);
+  if (err.empty()) {
+    err = removeParameterDirectory(comm, old);
+  }
   if (err.empty()) {
     msg.clear();
-    if (std::rename(tmp.c_str(), name.c_str()) != 0) {
-      msg = "Error: could not write the parameter file '" + name + "': " + std::strerror(errno);
+    struct stat st;
+    if (comm.getRank() == 0) {
+      if (::stat(dir.c_str(), &st) == 0 && std::rename(dir.c_str(), old.c_str()) != 0) {
+        msg = "Error: could not rename '" + dir + "' to '" + old + "': " + std::strerror(errno);
+      }
+      else if (std::rename(tmp.c_str(), dir.c_str()) != 0) {
+        msg = "Error: could not rename '" + tmp + "' to '" + dir + "': " + std::strerror(errno);
+      }
     }
     err = firstError(comm, msg);
-  }
-  if (!err.empty()) {
-    std::remove(tmp.c_str());
   }
   TEUCHOS_TEST_FOR_EXCEPTION(!err.empty(), std::runtime_error, err);
 }
@@ -1843,7 +1894,7 @@ vector<AnalysisManager::vector_RCP> AnalysisManager::readParametersBinary(MrHyDE
                                                                          const string & filebase) {
   Teuchos::TimeMonitor localtimer(*solver_->linalg->readfiletimer);
   const Teuchos::Comm<int> & comm = *comm_;
-  const string name = filebase + ".field.r" + std::to_string(comm.getRank()) + ".bin";
+  const string name = filebase + ".field/r" + std::to_string(comm.getRank()) + ".bin";
   std::vector<ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > > slabs = current.getField();
   const uint64_t num_steps = current.haveDynamicField() ? slabs.size() : 1;
   const uint64_t global_rows = static_cast<uint64_t>(params_->param_owned_map->getGlobalNumElements());
@@ -1881,7 +1932,7 @@ vector<AnalysisManager::vector_RCP> AnalysisManager::readParametersBinary(MrHyDE
   Teuchos::reduceAll(comm, Teuchos::REDUCE_MIN, 1, &id, &lowest);
   Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &id, &highest);
   TEUCHOS_TEST_FOR_EXCEPTION(lowest != highest, std::runtime_error,
-                             "Error: the files '" + filebase + ".field.r*.bin' come from different runs.");
+                             "Error: the files '" + filebase + ".field/r*.bin' come from different runs.");
 
   std::vector<int64_t> ids;
   msg.clear();
@@ -1904,7 +1955,7 @@ vector<AnalysisManager::vector_RCP> AnalysisManager::readParametersBinary(MrHyDE
   int missing = to_full.isLocallyComplete() ? 0 : 1, any_missing = 0;
   Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &missing, &any_missing);
   TEUCHOS_TEST_FOR_EXCEPTION(any_missing != 0 || !file_map->isOneToOne(), std::runtime_error,
-                             "Error: the files '" + filebase + ".field.r*.bin' hold row ids that do not match this run's parameter map.");
+                             "Error: the files '" + filebase + ".field/r*.bin' hold row ids that do not match this run's parameter map.");
 
   vector<vector_RCP> field;
   std::vector<double> values(ids.size());

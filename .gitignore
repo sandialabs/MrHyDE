@@ -27,7 +27,7 @@ regression/**/mrhyde.results
 regression/**/*filtered
 regression/**/v.field.*.mm
 regression/optimization/control_*/*.mm
-regression/optimization/control_*/*.bin
+regression/optimization/control_*/*.field*/
 regression/optimization/control_rows/hess_exact*
 regression/**/objective.txt
 regression/TEST-package.xml
