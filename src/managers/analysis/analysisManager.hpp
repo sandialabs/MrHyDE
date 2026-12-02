@@ -168,6 +168,11 @@ public:
     
   MrHyDE_OptVector recoverParametersFromFile();
   
+  // Binary parameter files: one per rank with only its slab's rows; rows a file lacks keep the reader's initial field.
+  void writeParametersBinary(MrHyDE_OptVector & vec, const string & filebase);
+
+  vector<vector_RCP> readParametersBinary(MrHyDE_OptVector & current, const string & filebase);
+
   vector<vector<vector_RCP> > recoverForwardStateFromFile();
   
 private:

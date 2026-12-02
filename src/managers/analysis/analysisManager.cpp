@@ -17,6 +17,7 @@
 #include "MrHyDE_Sample_Set_Reader.hpp"
 #include "MrHyDE_HessianOperator.hpp"
 #include "paramRieszUtil.hpp"
+#include "parameterFile.hpp"
 #include "AnasaziBasicEigenproblem.hpp"
 #include "AnasaziBlockKrylovSchurSolMgr.hpp"
 #include "AnasaziTpetraAdapter.hpp"

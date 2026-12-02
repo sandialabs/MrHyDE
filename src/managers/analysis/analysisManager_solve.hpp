@@ -1533,6 +1533,50 @@ void AnalysisManager::restartSolve()
 }
 
 // ========================================================================================
+// 'text', the default: Matrix Market files through rank 0; 'binary': one file per rank, gradient files included.
+// ========================================================================================
+
+static bool binaryParameterFiles(Teuchos::ParameterList & analysis, const string & key) {
+  if (!analysis.isParameter(key)) {
+    return false;
+  }
+  const string format = analysis.get<string>(key);
+  TEUCHOS_TEST_FOR_EXCEPTION(format != "text" && format != "binary", std::runtime_error,
+                             "Error: 'Analysis: " + key + "' must be text or binary, not '" + format + "'.");
+  return format == "binary";
+}
+
+// ========================================================================================
+// The message of the lowest rank that failed, on every rank; empty when no rank failed.
+// ========================================================================================
+
+static string firstError(const Teuchos::Comm<int> & comm, const string & mine) {
+  const int size = comm.getSize();
+  int rank = mine.empty() ? size : comm.getRank();
+  int first = size;
+  Teuchos::reduceAll(comm, Teuchos::REDUCE_MIN, 1, &rank, &first);
+  if (first == size) {
+    return string();
+  }
+  int len = comm.getRank() == first ? static_cast<int>(mine.size()) : 0;
+  Teuchos::broadcast(comm, first, 1, &len);
+  string text = comm.getRank() == first ? mine : string(len, ' ');
+  Teuchos::broadcast(comm, first, len, &text[0]);
+  return text;
+}
+
+// ========================================================================================
+// ========================================================================================
+
+static string withCommas(const uint64_t n) {
+  string s = std::to_string(n);
+  for (int i = static_cast<int>(s.size()) - 3; i > 0; i -= 3) {
+    s.insert(static_cast<size_t>(i), ",");
+  }
+  return s;
+}
+
+// ========================================================================================
 // ========================================================================================
 
 MrHyDE_OptVector AnalysisManager::recoverParametersFromFile() {
@@ -1602,6 +1646,11 @@ MrHyDE_OptVector AnalysisManager::recoverParametersFromFile() {
   // Are they dynamic?
   bool have_dyn_field = currparams.haveDynamicField();
   
+  const bool binary = have_field && binaryParameterFiles(settings_->sublist("Analysis"), "parameter recovery format");
+  if (binary) {
+    field_params = this->readParametersBinary(currparams, paramfilebase);
+  }
+
   // Files hold every parameter row; the control keeps its own.
   auto readControlFromFile = [&](const std::string & name) {
     vector_RCP vec = solver_->linalg->readParameterVectorFromFile(name);
@@ -1612,7 +1661,7 @@ MrHyDE_OptVector AnalysisManager::recoverParametersFromFile() {
   };
 
   // Read in from file if present
-  if (have_field) {
+  if (have_field && !binary) {
     if (have_dyn_field) {
       std::vector<ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > > currfield = currparams.getField();
       size_t numparams = currfield.size();
@@ -1692,6 +1741,11 @@ void AnalysisManager::writeOptVectorToFile(MrHyDE_OptVector & vec, string & file
   // Are they dynamic?
   bool have_dyn_field = vec.haveDynamicField();
   
+  if (have_field && binaryParameterFiles(settings_->sublist("Analysis"), "parameter storage format")) {
+    this->writeParametersBinary(vec, filebase);
+    return;
+  }
+
   // Files hold every parameter row.
   auto writeControlToFile = [&](ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > slab, string & name) {
     if (params_->control_map.is_null()) { solver_->linalg->writeROLVectorToFile(slab, name); return; }
@@ -1721,4 +1775,166 @@ void AnalysisManager::writeOptVectorToFile(MrHyDE_OptVector & vec, string & file
     }
   }
   
+}
+
+// ========================================================================================
+// Each rank writes the rows its slabs own, with their global ids; nothing moves between ranks.
+// ========================================================================================
+
+void AnalysisManager::writeParametersBinary(MrHyDE_OptVector & vec, const string & filebase) {
+  Teuchos::TimeMonitor localtimer(*solver_->linalg->writefiletimer);
+  static_assert(sizeof(GO) == sizeof(int64_t), "binary parameter files store 8-byte row ids");
+  const Teuchos::Comm<int> & comm = *comm_;
+  const string name = filebase + ".field.r" + std::to_string(comm.getRank()) + ".bin";
+  // Written under a temporary name and renamed once every rank has written, so no half-written file has the real name.
+  const string tmp = name + ".tmp";
+  std::vector<ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > > slabs = vec.getField();
+
+  long long dump_id = comm.getRank() == 0 ? static_cast<long long>(newParameterDumpId()) : 0;
+  Teuchos::broadcast(comm, 0, 1, &dump_id);
+
+  string msg;
+  try {
+    const Teuchos::ArrayView<const GO> gids = slabs[0]->getVector()->getMap()->getLocalElementList();
+    const std::vector<int64_t> ids(gids.begin(), gids.end());
+    ParameterFileHeader header;
+    header.num_ranks = static_cast<uint64_t>(comm.getSize());
+    header.rank = static_cast<uint64_t>(comm.getRank());
+    header.global_rows = static_cast<uint64_t>(params_->param_owned_map->getGlobalNumElements());
+    header.local_rows = ids.size();
+    header.num_steps = slabs.size();
+    header.layout_check = params_->layout_check;
+    header.dump_id = static_cast<uint64_t>(dump_id);
+    ParameterFileWriter file(tmp, header, ids);
+    std::vector<double> values(ids.size());
+    for (size_t t=0; t<slabs.size(); ++t) {
+      Teuchos::ArrayRCP<const ScalarT> data = slabs[t]->getVector()->getData(0);
+      if (static_cast<size_t>(data.size()) != values.size()) {
+        throw std::runtime_error("time step " + std::to_string(t) + " has " + std::to_string(data.size())
+                                 + " rows on this rank, time step 0 has " + std::to_string(values.size()));
+      }
+      std::copy(data.begin(), data.end(), values.begin());
+      file.writeStep(t, values.data());
+    }
+    file.close();
+  }
+  catch (const std::exception & e) {
+    msg = "Error: could not write the parameter file '" + name + "': " + e.what();
+  }
+  string err = firstError(comm, msg);
+  if (err.empty()) {
+    msg.clear();
+    if (std::rename(tmp.c_str(), name.c_str()) != 0) {
+      msg = "Error: could not write the parameter file '" + name + "': " + std::strerror(errno);
+    }
+    err = firstError(comm, msg);
+  }
+  if (!err.empty()) {
+    std::remove(tmp.c_str());
+  }
+  TEUCHOS_TEST_FOR_EXCEPTION(!err.empty(), std::runtime_error, err);
+}
+
+// ========================================================================================
+// Rows the file does not hold keep the current slab's values, the initial field.
+// ========================================================================================
+
+vector<AnalysisManager::vector_RCP> AnalysisManager::readParametersBinary(MrHyDE_OptVector & current,
+                                                                         const string & filebase) {
+  Teuchos::TimeMonitor localtimer(*solver_->linalg->readfiletimer);
+  const Teuchos::Comm<int> & comm = *comm_;
+  const string name = filebase + ".field.r" + std::to_string(comm.getRank()) + ".bin";
+  std::vector<ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > > slabs = current.getField();
+  const uint64_t num_steps = current.haveDynamicField() ? slabs.size() : 1;
+  const uint64_t global_rows = static_cast<uint64_t>(params_->param_owned_map->getGlobalNumElements());
+
+  std::unique_ptr<ParameterFileReader> file;
+  string msg;
+  try {
+    file.reset(new ParameterFileReader(name));
+  }
+  catch (const std::exception & e) {
+    msg = "Error: could not read the parameter file '" + name + "': " + e.what();
+  }
+  // Checked before the first reduction, so rank 0's header message wins over a file missing on a higher rank.
+  if (file) {
+    const ParameterFileHeader & head = file->header();
+    if (head.num_ranks != static_cast<uint64_t>(comm.getSize())) {
+      msg = "Error: parameter file '" + name + "' was written on " + std::to_string(head.num_ranks)
+            + " ranks; this run has " + std::to_string(comm.getSize())
+            + ". Binary parameter files must be read on the writer's rank count and mesh decomposition.";
+    }
+    else if (head.global_rows != global_rows || head.num_steps != num_steps) {
+      msg = "Error: parameter file '" + name + "' was written for " + withCommas(head.global_rows)
+            + " parameter rows and " + std::to_string(head.num_steps) + " time steps; this run has "
+            + withCommas(global_rows) + " rows and " + std::to_string(num_steps) + " time steps.";
+    }
+    else if (head.layout_check != params_->layout_check) {
+      msg = "Error: parameter file '" + name + "' was written with a different mesh decomposition.";
+    }
+  }
+  string err = firstError(comm, msg);
+  TEUCHOS_TEST_FOR_EXCEPTION(!err.empty(), std::runtime_error, err);
+  const ParameterFileHeader & head = file->header();
+
+  long long id = static_cast<long long>(head.dump_id), lowest = 0, highest = 0;
+  Teuchos::reduceAll(comm, Teuchos::REDUCE_MIN, 1, &id, &lowest);
+  Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &id, &highest);
+  TEUCHOS_TEST_FOR_EXCEPTION(lowest != highest, std::runtime_error,
+                             "Error: the files '" + filebase + ".field.r*.bin' come from different runs.");
+
+  std::vector<int64_t> ids;
+  msg.clear();
+  try {
+    ids = file->ids();
+  }
+  catch (const std::exception & e) {
+    msg = "Error: could not read the parameter file '" + name + "': " + e.what();
+  }
+  err = firstError(comm, msg);
+  TEUCHOS_TEST_FOR_EXCEPTION(!err.empty(), std::runtime_error, err);
+
+  // The ids are the writer's rows, whatever their partition; one export puts them on this run's parameter map.
+  const Tpetra::global_size_t INVALID = Teuchos::OrdinalTraits<Tpetra::global_size_t>::invalid();
+  const Teuchos::Array<GO> gids(ids.begin(), ids.end());
+  const Teuchos::RCP<const LA_Map> file_map = Teuchos::rcp(new LA_Map(INVALID, gids(), 0,
+                                                                      params_->param_owned_map->getComm()));
+  const Tpetra::Export<LO,GO,SolverNode> to_full(file_map, params_->param_owned_map);
+  // Damaged ids would otherwise drop or merge rows without a message.
+  int missing = to_full.isLocallyComplete() ? 0 : 1, any_missing = 0;
+  Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &missing, &any_missing);
+  TEUCHOS_TEST_FOR_EXCEPTION(any_missing != 0 || !file_map->isOneToOne(), std::runtime_error,
+                             "Error: the files '" + filebase + ".field.r*.bin' hold row ids that do not match this run's parameter map.");
+
+  vector<vector_RCP> field;
+  std::vector<double> values(ids.size());
+  for (size_t t=0; t<num_steps; ++t) {
+    msg.clear();
+    try {
+      file->readStep(t, values.data());
+    }
+    catch (const std::exception & e) {
+      msg = "Error: could not read the parameter file '" + name + "': " + e.what();
+    }
+    err = firstError(comm, msg);
+    TEUCHOS_TEST_FOR_EXCEPTION(!err.empty(), std::runtime_error, err);
+
+    LA_MultiVector from_file(file_map, 1, false);
+    {
+      Teuchos::ArrayRCP<ScalarT> data = from_file.getDataNonConst(0);
+      std::copy(values.begin(), values.end(), data.begin());
+    }
+    vector_RCP full = Teuchos::rcp(new LA_MultiVector(params_->param_owned_map, 1));
+    params_->fromControl(*slabs[t]->getVector(), *full, true);
+    full->doExport(from_file, to_full, Tpetra::REPLACE);
+    if (params_->control_map.is_null()) {
+      field.push_back(full);
+    }
+    else {
+      vector_RCP ctrl = Teuchos::rcp(new LA_MultiVector(params_->control_map, 1));
+      params_->toControl(*full, *ctrl, false);
+      field.push_back(ctrl);
+    }
+  }
+  return field;
 }

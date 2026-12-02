@@ -13,10 +13,13 @@ ANONYMOUS:
     Xprocs: 2
     Zprocs: 1
   Analysis:
-    analysis type: forward
+    analysis type: forward+adjoint
     read parameters from file: true
-    parameter recovery file: popt
+    parameter recovery file: ptext
+    write parameters to file: true
+    parameter storage file: pconv
+    parameter storage format: binary
   Postprocess:
     write objective to file: true
-    objective storage file: obj_fwd
+    objective storage file: obj_conv
 ...

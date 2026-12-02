@@ -398,6 +398,26 @@ void ParameterManager<Node>::setupDiscretizedParameters(vector<vector<Teuchos::R
     param_exporter = Teuchos::rcp(new LA_Export(param_overlapped_map, param_owned_map));
     param_importer = Teuchos::rcp(new LA_Import(param_owned_map, param_overlapped_map));
     
+    // Computed here because a memory purge can drop the STK mesh before a binary parameter file is written or read.
+    auto binary = [&](const string & key) {
+      if (!settings->isSublist("Analysis") || !settings->sublist("Analysis").isParameter(key)) {
+        return false;
+      }
+      const string format = settings->sublist("Analysis").get<string>(key);
+      TEUCHOS_TEST_FOR_EXCEPTION(format != "text" && format != "binary", std::runtime_error,
+                                 "Error: 'Analysis: " + key + "' must be text or binary, not '" + format + "'.");
+      return format == "binary";
+    };
+    if ((binary("parameter storage format") || binary("parameter recovery format")) && !mesh->stk_mesh.is_null()) {
+      std::vector<stk::mesh::Entity> elements;
+      mesh->stk_mesh->getMyElements(elements);
+      std::vector<uint64_t> ids(elements.size());
+      for (size_t e=0; e<elements.size(); ++e) {
+        ids[e] = static_cast<uint64_t>(mesh->stk_mesh->elementGlobalId(elements[e]));
+      }
+      layout_check = hashSortedIds(ids);
+    }
+
     //vector< vector<int> > param_nodesOS(numParamUnknownsOS); // should be overlapped
     //vector< vector<int> > param_nodes(numParamUnknowns); // not overlapped -- for bounds
     vector< vector< vector<ScalarT> > > param_initial_vals; // custom initial guess set by assembler->groups

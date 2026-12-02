@@ -10,6 +10,7 @@
 #include "parameterManager.hpp"
 #include "Panzer_IntrepidFieldPattern.hpp"
 #include "Panzer_STKConnManager.hpp"
+#include "parameterFile.hpp"
 
 using namespace MrHyDE;
 

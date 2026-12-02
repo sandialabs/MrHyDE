@@ -244,6 +244,7 @@ namespace MrHyDE {
 
     Teuchos::RCP<const LA_Map> control_map;                    // Rows the control lives on; null: every row
     Teuchos::RCP<LA_Import> to_control;                        // param_owned_map -> control_map; null: identity
+    uint64_t layout_check = 0;                                 // Hash of the owned elements' global ids; set for binary parameter files
 
     bool have_dynamic_discretized;                             // Whether discretized parameters change in time
     bool have_dynamic_scalar;                                  // Whether scalar parameters change in time
