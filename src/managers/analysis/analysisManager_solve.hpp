@@ -839,6 +839,18 @@ void AnalysisManager::ROL2Solve()
   // Generate data and get objective
   obj = Teuchos::rcp(new ROL::Objective_MILO<RealT>(solver_, postproc_, params_));
 
+  int write_freq = settings_->sublist("Analysis").get<int>("parameter write frequency", 0);
+  if (write_freq > 0 && settings_->sublist("Analysis").get<bool>("write parameters to file", false)) {
+    TEUCHOS_TEST_FOR_EXCEPTION(settings_->sublist("Analysis").get<string>("parameter storage format", "text") != "binary",
+                               std::runtime_error, "Error: 'parameter write frequency' needs 'parameter storage format: binary'; "
+                               "text files are rewritten in place, so a run stopped during a write would leave parts of two controls.");
+    string filebase = settings_->sublist("Analysis").get<string>("parameter storage file", "params");
+    obj->setControlWriter(write_freq, [this, filebase](MrHyDE_OptVector & xk) {
+      string base = filebase;
+      this->writeOptVectorToFile(xk, base);
+    });
+  }
+
   MrHyDE_OptVector xtmp = params_->getCurrentVector();
 
   Teuchos::RCP<ROL::Vector<ScalarT>> x = xtmp.clone();
@@ -958,6 +970,10 @@ void AnalysisManager::ROL2Solve()
 
   // Run algorithm.
   rolSolver.solve(*outStream);
+
+  // ROL's last trial point may have been rejected: load the final iterate before writing or plotting it.
+  MrHyDE_OptVector xfinal = Teuchos::dyn_cast<MrHyDE_OptVector >(*x);
+  params_->updateParams(xfinal);
 
   // ScalarT optTime = timer.stop();
 
@@ -1894,7 +1910,16 @@ vector<AnalysisManager::vector_RCP> AnalysisManager::readParametersBinary(MrHyDE
                                                                          const string & filebase) {
   Teuchos::TimeMonitor localtimer(*solver_->linalg->readfiletimer);
   const Teuchos::Comm<int> & comm = *comm_;
-  const string name = filebase + ".field/r" + std::to_string(comm.getRank()) + ".bin";
+  int use_old = 0;
+  if (comm.getRank() == 0) {
+    struct stat st;
+    use_old = ::stat((filebase + ".field").c_str(), &st) != 0 && ::stat((filebase + ".field.old").c_str(), &st) == 0;
+  }
+  Teuchos::broadcast(comm, 0, 1, &use_old);
+  if (comm.getRank() == 0 && use_old && verbosity_ >= 5) {
+    cout << filebase << ".field not found; reading " << filebase << ".field.old, the control written before it" << endl;
+  }
+  const string name = filebase + (use_old ? ".field.old/r" : ".field/r") + std::to_string(comm.getRank()) + ".bin";
   std::vector<ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > > slabs = current.getField();
   const uint64_t num_steps = current.haveDynamicField() ? slabs.size() : 1;
   const uint64_t global_rows = static_cast<uint64_t>(params_->param_owned_map->getGlobalNumElements());

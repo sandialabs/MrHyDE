@@ -128,6 +128,28 @@ status += check(same('iv_conv', 'iv_opt') and same('iv_fwd', 'iv_conv'),
                 'initial value: the text and the binary file give the same objective')
 status += check(continues('iv_restart', 'iv_opt'), 'initial value: restart from the binary file starts at the last iterate')
 
+# ==============================================================================
+# 6. Writes during the optimization, and a last step ROL rejects.
+
+# Both writes hold the step-1 iterate, so the files match except for the dump id.
+def payload(base, r):
+  b = open('%s/r%d.bin' % (base, r), 'rb').read()
+  return b[:64] + b[72:]
+
+for name in ('every_opt', 'every_fwd', 'rej_opt', 'rej_fwd'):
+  status += run(name)
+status += check(rows['every_opt'] == rows['bin_opt'][:2]
+                and os.path.isdir('pevery.field') and os.path.isdir('pevery.field.old')
+                and all(payload('pevery.field', r) == payload('pevery.field.old', r) for r in range(2))
+                and same('every_fwd', 'every_opt'),
+                'write frequency: same optimization, the write after step 1 matches the end-of-run write')
+status += check(len(rows['rej_opt']) == 2 and not close(rows['rej_opt'][0][0], rows['bin_opt'][0][0], 1.0e-6)
+                and close(obj['rej_fwd'], rows['rej_opt'][-1][0], 1.0e-6),
+                'rejected last step: the file holds the last iterate, not the rejected trial point')
+status += its.call('rm -rf pevery.field')
+status += run('every_fwd')
+status += check(same('every_fwd', 'every_opt'), 'missing set: the reader falls back to the .old set')
+
 if its.opts.clean and not status:
   status += its.call('rm -rf mrhyde_*.log obj_*.dat *.field.*.mm *.field *.field.tmp *.field.old')
 

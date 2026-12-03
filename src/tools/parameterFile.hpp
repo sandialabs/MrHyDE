@@ -125,7 +125,8 @@ namespace MrHyDE {
     void close() {
       const int fd = fd_;
       fd_ = -1;
-      if (::close(fd) != 0) {
+      const int synced = ::fsync(fd);
+      if (::close(fd) != 0 || synced != 0) {
         throw std::runtime_error(std::strerror(errno));
       }
     }
