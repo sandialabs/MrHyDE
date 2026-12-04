@@ -1,0 +1,105 @@
+%YAML 1.1
+---
+ANONYMOUS:
+  debug level: 0
+  verbosity: 0
+  Mesh:
+    dimension: 3
+    shape: hex
+    xmin: 0.0
+    xmax: 2.00000000000000011e-01
+    ymin: 0.0
+    ymax: 2.00000000000000011e-01
+    zmin: 0.0
+    zmax: 1.0
+    NX: 2
+    NY: 2
+    NZ: 10
+    Xprocs: 1
+    Yprocs: 1
+    Zprocs: 1
+    blocknames: eblock-0_0_0
+    Periodic BCs:
+      Count: 2
+      Periodic Condition 1: 'xz-all 1e-10: top;bottom'
+      Periodic Condition 2: 'yz-all 1e-10: left;right'
+  Physics:
+    physics set names: "Eeqn, Beqn"
+    Eeqn:
+      modules: maxwell
+      active variables: E
+      Initial conditions:
+        'E[x]': '0.0'
+        'E[y]': '0.0'
+        'E[z]': '0.0'
+      Dirichlet conditions:
+        Ex:
+          back: '0.0'
+          front: '0.0'
+        Ey:
+          back: '0.0'
+          front: '0.0'
+        Ez:
+          back: '0.0'
+          front: '0.0'
+    Beqn:
+      modules: maxwell
+      active variables: B
+      Initial conditions:
+        'B[x]': '0.0'
+        'B[y]': '0.5*cos(pi*z)'
+        'B[z]': '0.0'
+  Discretization:
+    Eeqn:
+      order:
+        E: 1
+      quadrature: 2
+      side quadrature: 2
+    Beqn:
+      order:
+        B: 1
+      quadrature: 2
+      side quadrature: 2
+  Functions:
+    permittivity: '1.0'
+    permeability: '1.0'
+    current x: '-(1.5*pi*cos(2*pi*t) + sig*sin(2*pi*t))*sin(pi*z)'
+    current y: '0.0'
+    current z: '0.0'
+    conductivity: 'sig'
+    sig: '1.0'
+  Solver:
+    solver: 'transient'
+    transient BDF order: 1
+    transient Butcher tableau: FWE
+    Eeqn:
+      transient Butcher tableau: FWE-midpoint
+    workset size: 100
+    nonlinear TOL: 1.0e-07
+    linear TOL: 1.0e-14
+    max nonlinear iters: 1
+    max linear iters: 500
+    final time: 6.250000000000e-01
+    number of steps: 13
+    initial type: L2-projection
+    use basis database: true
+    use mass database: true
+    matrix free: false
+    use custom PCG: true
+    lump mass: false
+    use sparsifying mass quadrature: true
+    fully explicit: true
+    sparse mass format: false
+  Analysis:
+    analysis type: forward
+  Postprocess:
+    compute errors: true
+    record start time: 6.009615384615e-01
+    True solutions:
+        'E[x]': 'sin(pi*z)*sin(2*pi*t)'
+        'E[y]': '0.0'
+        'E[z]': '0.0'
+        'B[x]': '0.0'
+        'B[y]': '0.5*cos(pi*z)*cos(2*pi*t)'
+        'B[z]': '0.0'
+...

@@ -97,6 +97,26 @@ public:
               const int & stepnum);
   
   /**
+   * @brief Records solution fields, with separate states for storage and for output
+   * @param current_soln States stored for the adjoint, written by writeStateToFile and used for the
+   *                     objectives and responses
+   * @param current_time Current time value
+   * @param stepnum      Time step number
+   * @param output_soln  States used for the exodus output, errors, flux responses, integrated
+   *                     quantities, weighted norm and sensors
+   */
+  void record(vector<vector_RCP> & current_soln, const ScalarT & current_time,
+              const int & stepnum, vector<vector_RCP> & output_soln);
+  
+  /**
+   * @brief As above, with a third list of states for the objectives and responses
+   * @param objective_soln States used for the objectives and responses
+   */
+  void record(vector<vector_RCP> & current_soln, const ScalarT & current_time,
+              const int & stepnum, vector<vector_RCP> & output_soln,
+              vector<vector_RCP> & objective_soln);
+  
+  /**
    * @brief Reports all collected postprocessing data
    */
   void report();
@@ -325,10 +345,56 @@ public:
                                const ScalarT & current_time,
                                const int & tindex,
                                const ScalarT & deltat);
-  
+
+  /**
+   * @brief AD-free state gradient of the EM-energy 'integrated control' objectives (explicit split adjoint).
+   *        grad += sum_obj weight*scale*int_{obj block} u.v over the objective's quadrature, i.e.,
+   *        the gradient of weight*int 0.5*c*|u|^2 with scale = dt*c (c = eps for E, 1/mu for B).
+   *
+   * @param[in] set     Physics set (single vector-valued variable).
+   * @param[in] sol     State of the set (overlapped).
+   * @param[in] scale   dt times the coefficient of |u|^2/2 in the objective.
+   * @param[in,out] grad Gradient (owned map of set), summed into.
+   */
+  void addEnergyObjectiveGradState(const size_t & set, vector_RCP & sol, const ScalarT & scale,
+                                   vector_RCP & grad);
+
+  /**
+   * @brief AD-free end-point term of the EM-energy objective (explicit split, second order): adds
+   *        weight*scale*int_block |u|^2/2 to objective_end_term of every integrated control objective with
+   *        a nonzero weight (summed over ranks), as addEnergyObjectiveGradState differentiates it.
+   *
+   * @param[in] set   Physics set (single vector-valued variable).
+   * @param[in] sol   State of the set (overlapped).
+   * @param[in] scale Time weight times the coefficient of |u|^2/2 (e.g. +-dt/2 eps).
+   */
+  void addEnergyEndTerm(const size_t & set, vector_RCP & sol, const ScalarT & scale);
+
+  /**
+   * @brief AD-free control transpose (explicit split adjoint): sens = scale*int curl(phi_k).mu_E over the
+   *        blocks where the current is curl(<discretized parameter>), i.e., scale*F^T mu_E.
+   *
+   * @param[in] muE    E-space vector (overlapped).
+   * @param[in] scale  Scale factor (-1/eps for the 3D maxwell module).
+   * @param[out] sens  Result (owned parameter map, overwritten).
+   */
+  void computeControlTranspose(vector_RCP & muE, const ScalarT & scale, vector_RCP & sens);
+
+  /**
+   * @brief AD-free gradient of the volume regularizations (explicit split adjoint), identified by name:
+   *        'l2reg' = 0.5*|p|^2 and 'curlreg' = 0.5*|curl p|^2. Adds
+   *        scale*regwt*int p.phi_k (l2reg) or scale*regwt*int curl(p).curl(phi_k) (curlreg) over the
+   *        blocks of the objective that owns the regularization. Linear in p, so p = v gives R''v.
+   *
+   * @param[in] p_over  Discretized parameter (overlapped), e.g. one dynamic slot.
+   * @param[in] scale   Time weight of the slot (dt).
+   * @param[in,out] grad Gradient (owned parameter map), summed into.
+   */
+  void addRegularizationGradParam(vector_RCP & p_over, const ScalarT & scale, vector_RCP & grad);
+
   // ========================================================================================
   // ========================================================================================
-  
+
   /**
    * @brief Writes the current solution fields to output (Exodus, HDF5, etc.).
    *
@@ -689,6 +755,9 @@ public:
   
   vector<ScalarT> weighted_norms; ///< Weighted norms used for error or misfit.
   vector<vector_RCP> norm_wts; ///< Weight vectors for norm computations.
+  vector_RCP reg_grad_over, reg_grad_owned; ///< Work vectors reused by addRegularizationGradParam.
+  vector<vector<View_Sc3>> reg_elem_mats; ///< Regularization element matrices per objective and group (addRegularizationGradParam).
+  bool have_reg_elem_mats = false; ///< Whether reg_elem_mats has been built.
   bool have_norm_weights = false; ///< Whether norm weights have been initialized.
   
   bool compute_response, write_response, compute_error, compute_subgrid_error, compute_weighted_norm; ///< Flags for various postprocessing tasks.
@@ -754,6 +823,7 @@ private:
   Teuchos::RCP<Teuchos::Time> computeDiscreteGradientTimer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::Postprocess::computeDiscreteSensitivities()"); ///< Timer for
   Teuchos::RCP<Teuchos::Time> objectiveGradParamTimer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::Postprocess::computeObjectiveGradParam()"); ///< Timer for objective computation.
   Teuchos::RCP<Teuchos::Time> objectiveGradStateTimer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::Postprocess::computeObjectiveGradState()"); ///< Timer for objective computation.
+  Teuchos::RCP<Teuchos::Time> regGradParamTimer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::Postprocess::addRegularizationGradParam()"); ///< Timer for the AD-free regularization gradient.
   
 };
 }

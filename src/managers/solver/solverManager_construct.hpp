@@ -65,6 +65,14 @@ Comm(Comm_), settings(settings_), mesh(mesh_), disc(disc_), physics(physics_), a
   compute_fwd_sens = settings->sublist("Solver").get<bool>("compute forward sensitivities",false);
   
   maxTimeStepCuts = settings->sublist("Solver").get<int>("maximum time step cuts",5);
+
+  // Revolve checkpointing for the transient adjoint.  Selected by
+  //   Analysis: forward state recovery type: checkpointing
+  // with the storage budget given by "number of checkpoints".
+  use_checkpointing = (settings->sublist("Analysis").get<string>("forward state recovery type","file")
+                       == "checkpointing");
+  num_checkpoints = settings->sublist("Analysis").get<int>("number of checkpoints",10);
+  num_forward_solves = 0;
   amplification_factor = settings->sublist("Solver").get<double>("explicit amplification factor",10.0);
   
   use_param_mass = settings->sublist("Solver").get<bool>("use parameter mass",false);
@@ -88,6 +96,20 @@ Comm(Comm_), settings(settings_), mesh(mesh_), disc(disc_), physics(physics_), a
   
   // Explicit integration mode - may disable some features
   fully_explicit = settings->sublist("Solver").get<bool>("fully explicit",false);
+  // Second-order E/B split (set 0 = {E}, set 1 = {B}, both FWE): the E set gets the source at
+  // t_n + dt/2 (FWE-midpoint) and the averaged loss, unless the deck sets them itself
+  explicit_split_second_order = settings->sublist("Solver").get<bool>("explicit split second order",false);
+  if (explicit_split_second_order) {
+    TEUCHOS_TEST_FOR_EXCEPTION(!fully_explicit, std::runtime_error,
+                               "Error: explicit split second order requires fully explicit: true");
+    TEUCHOS_TEST_FOR_EXCEPTION(settings->sublist("Solver").get<string>("transient Butcher tableau","BWE") != "FWE",
+                               std::runtime_error,
+                               "Error: explicit split second order requires transient Butcher tableau: FWE");
+    TEUCHOS_TEST_FOR_EXCEPTION(settings->sublist("Solver").get<int>("transient BDF order",1) != 1, std::runtime_error,
+                               "Error: explicit split second order requires transient BDF order: 1");
+    TEUCHOS_TEST_FOR_EXCEPTION(setnames.size() != 2, std::runtime_error,
+                               "Error: explicit split second order requires two physics sets, {E} then {B}");
+  }
   print_mass = settings->sublist("Solver").get<bool>("print mass",false);
   
   initial_type = settings->sublist("Solver").get<string>("initial type","L2-projection");
@@ -95,6 +117,31 @@ Comm(Comm_), settings(settings_), mesh(mesh_), disc(disc_), physics(physics_), a
   // needed information from the mesh
   blocknames = physics->block_names;
   phase_blocknames = physics->phase_block_names;
+
+  // Semi-implicit (averaged) loss term for explicit schemes, see setupAveragedLoss()
+  // The default coefficient matches the 3D maxwell E residual, (sigma/eps) E; the 2D
+  // maxwell residual has sigma E, and other physics need their own coefficient
+  averaged_loss = settings->sublist("Solver").get<bool>("averaged loss",explicit_split_second_order);
+  if (averaged_loss) {
+    TEUCHOS_TEST_FOR_EXCEPTION(!fully_explicit, std::runtime_error,
+                               "Error: averaged loss requires fully explicit: true");
+    string loss_setname = settings->sublist("Solver").get<string>("averaged loss set",setnames[0]);
+    for (size_t set=0; set<setnames.size(); ++set) {
+      if (setnames[set] == loss_setname) {
+        averaged_loss_set = set;
+      }
+    }
+    TEUCHOS_TEST_FOR_EXCEPTION(averaged_loss_set < 0, std::runtime_error,
+                               "Error: averaged loss set " + loss_setname + " is not a physics set");
+    averaged_loss_var = settings->sublist("Solver").get<string>("averaged loss variable","E");
+    TEUCHOS_TEST_FOR_EXCEPTION(dimension != 3 && !settings->sublist("Solver").isParameter("averaged loss coefficient"),
+                               std::runtime_error,
+                               "Error: the default averaged loss coefficient (sigma/epsilon) matches the 3D maxwell residual only; set 'averaged loss coefficient'");
+    string loss_coeff = settings->sublist("Solver").get<string>("averaged loss coefficient","sigma/epsilon");
+    for (size_t block=0; block<blocknames.size(); ++block) {
+      assembler->addFunction(block, "averaged loss coefficient", loss_coeff, "ip");
+    }
+  }
   
   // needed information from the physics interface
   numVars = physics->num_vars; //
@@ -139,6 +186,14 @@ Comm(Comm_), settings(settings_), mesh(mesh_), disc(disc_), physics(physics_), a
     numBasis.push_back(set_numBasis);
     maxBasis.push_back(set_maxBasis);
     
+  }
+  if (explicit_split_second_order) {
+    for (size_t block=0; block<blocknames.size(); ++block) {
+      bool varsok = (varlist[0][block].size() == 1 && varlist[0][block][0] == "E" &&
+                     varlist[1][block].size() == 1 && varlist[1][block][0] == "B");
+      TEUCHOS_TEST_FOR_EXCEPTION(!varsok, std::runtime_error,
+                                 "Error: explicit split second order requires set 0 = {E} and set 1 = {B} on block " + blocknames[block]);
+    }
   }
   
   // needed phase space information from the disc interface
@@ -203,6 +258,9 @@ Comm(Comm_), settings(settings_), mesh(mesh_), disc(disc_), physics(physics_), a
     // Check if there are settings unique to each set
     auto setSolverSettings = physics->solver_settings[set][0]; // [set][block]
 
+    if (explicit_split_second_order && set == 0 && !setSolverSettings.isParameter("transient Butcher tableau")) {
+      myButcherTab = "FWE-midpoint";
+    }
     myButcherTab = 
       setSolverSettings.get<string>("transient Butcher tableau",myButcherTab);
     myBDForder = 
@@ -237,6 +295,8 @@ Comm(Comm_), settings(settings_), mesh(mesh_), disc(disc_), physics(physics_), a
       }
     }
 
+    TEUCHOS_TEST_FOR_EXCEPTION(explicit_split_second_order && set == 1 && myButcherTab != "FWE", std::runtime_error,
+                               "Error: explicit split second order requires transient Butcher tableau: FWE on the B set");
     ButcherTab.push_back(myButcherTab);
     BDForder.push_back(myBDForder);
     startupButcherTab.push_back(myStartupButcherTab); 
@@ -318,6 +378,16 @@ Comm(Comm_), settings(settings_), mesh(mesh_), disc(disc_), physics(physics_), a
       }
     }
   
+    // A fully explicit, matrix-free run allocates no overlapped graph, which the projected initial data needs
+    bool projected_initial = have_initial_conditions[set] && !scalarInitialData[set] &&
+                             (initial_type == "L2-projection" || initial_type == "L2-projection-HFACE");
+    TEUCHOS_TEST_FOR_EXCEPTION(projected_initial && fully_explicit &&
+                               settings->sublist("Solver").get<bool>("matrix free",false), std::runtime_error,
+                               "Error: initial type " + initial_type + " for physics set " + setnames[set] +
+                               " needs matrix free: false when fully explicit (or use scalar data: true)");
+
+    // scalarInitialValues is indexed by set, so every set gets an entry (empty unless scalar data)
+    scalarInitialValues.push_back(vector<vector<ScalarT> >());
     if (have_initial_conditions[set] && scalarInitialData[set]) {
       vector<vector<ScalarT> > setInitialValues;
       for (size_t block=0; block<blocknames.size(); ++block) {
@@ -336,7 +406,7 @@ Comm(Comm_), settings(settings_), mesh(mesh_), disc(disc_), physics(physics_), a
         }
         setInitialValues.push_back(blockInitialValues);
       }
-      scalarInitialValues.push_back(setInitialValues);
+      scalarInitialValues[set] = setInitialValues;
     }
     
   }
