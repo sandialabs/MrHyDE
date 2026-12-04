@@ -140,6 +140,10 @@ void PostprocessManager<Node>::computeIntegratedQuantities(vector<vector_RCP> &c
 
     size_t globalBlock = integratedQuantities[iLocal][0].block; // all IQs with same first index share a block
 
+    // Evaluate functions of t at the solution's time, not the last stage time the solve left in the workset.
+    const ScalarT stage_time = assembler->wkset[globalBlock]->time;
+    assembler->wkset[globalBlock]->setTime(currenttime);
+
     vector<ScalarT> allsums; // For the final results after summing over MPI processes
 
     // the first n IQs are needed by the workset for residual calculations
@@ -260,6 +264,8 @@ void PostprocessManager<Node>::computeIntegratedQuantities(vector<vector_RCP> &c
       }
       std::cout << std::endl;
     }
+
+    assembler->wkset[globalBlock]->setTime(stage_time);
 
     // need to put in the right place now (accessible to the residual) and
     // update any parameters which depend on the IQs
