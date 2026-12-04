@@ -444,10 +444,10 @@ void PostprocessManager<Node>::writeSolution(vector<vector_RCP> &current_soln, c
         for (size_t grp = 0; grp < assembler->groups[block].size(); ++grp)
         {
           auto eID = assembler->groups[block][grp]->localElemID;
-          // Gather every physics set: updateWorkset maps all of them from the
-          // buffer shared by the groups of this block
-          for (size_t set = 0; set < sol_kv.size(); ++set)
-          {
+          // updateWorkset seeds every set's solution into the workset, but only
+          // performGather copies a set's current solution into the group data, so
+          // gather all sets; with set 0 only, later sets' fields used a stale solution.
+          for (size_t set = 0; set < sol_kv.size(); ++set) {
             assembler->performGather(set, block, grp, sol_kv[set], 0, 0);
           }
           assembler->performGather(0, block, grp, params_kv[0], 4, 0);
@@ -494,11 +494,10 @@ void PostprocessManager<Node>::writeSolution(vector<vector_RCP> &current_soln, c
         for (size_t grp = 0; grp < assembler->groups[block].size(); ++grp)
         {
           auto eID = assembler->groups[block][grp]->localElemID;
-          // Gather every physics set and the discretized parameters:
-          // updateWorkset maps all of them from the buffers shared by the
-          // groups of this block
-          for (size_t set = 0; set < sol_kv.size(); ++set)
-          {
+          // Gather every set's solution, as for the extra cell fields above,
+          // and the discretized parameters, which updateWorkset also maps
+          // from the buffer shared by the groups of this block.
+          for (size_t set = 0; set < sol_kv.size(); ++set) {
             assembler->performGather(set, block, grp, sol_kv[set], 0, 0);
           }
           assembler->performGather(0, block, grp, params_kv[0], 4, 0);
