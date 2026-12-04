@@ -9,6 +9,8 @@ before committing to a long optimization.
 | `maxwell/hess_vec_check_lq/` | Checks gradient and HessVec correctness on an LQ Maxwell control problem. |
 | `maxwell/1d_periodic_exact_vs_fd_hess/` | Times exact HessVec against the FD fallback on the same problem. |
 | `maxwell/sobolev_metric/` | Reproduces the paper's refinement study in-code: a Sobolev H(curl) metric keeps the trust-region CG count flat under z-refinement and well below the Euclidean count under time and transverse refinement. |
+| `maxwell/explicit_split_adjoint_checks/` | Full gradient, HessVec and operator checks of the explicit E/B split adjoint (100 steps; the suite runs a 25-step version). |
+| `maxwell/explicit_split_checkpointed/` | Revolve checkpointing in the explicit split adjoint gives the stored-state derivatives (100 steps; the suite runs a 25-step version). |
 | `thermal/hess_vec_check_lq/` | Same correctness checks on thermal, plus a mesh sweep. |
 | `thermal/hess_vec_check_lq_tracking/` | Same again, with a nonzero tracking target wrapped in `trk_gate`. |
 
