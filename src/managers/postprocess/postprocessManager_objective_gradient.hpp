@@ -252,7 +252,11 @@ DFAD PostprocessManager<Node>::computeObjectiveGradParam(const size_t &obj, vect
 
       params->sacadoizeParams(false);
 
-      for (size_t grp = 0; grp < assembler->groups[block].size(); ++grp)
+      // Skipped when the objective never reads a discretized parameter: that derivative is zero.
+      const bool reads_params = !assembler->groups[block].empty() &&
+                                fman->readsAny(objectives[obj].name, "ip", params->discretized_param_names);
+
+      for (size_t grp = 0; reads_params && grp < assembler->groups[block].size(); ++grp)
       {
 
         auto wts = assembler->groups[block][grp]->wts;
