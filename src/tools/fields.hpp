@@ -92,40 +92,72 @@ namespace MrHyDE {
     
       // Check if the field is a derivative
       {
-        size_t gfound = expression_.find("grad");
-        if (gfound!=std::string::npos) {
-          derivative_type_ = "grad";
-        }
-        
-        size_t dfound = expression_.find("div");
-        if (dfound!=std::string::npos) {
-          derivative_type_ = "div";
-        }
-        
-        size_t cfound = expression_.find("curl");
-        if (cfound!=std::string::npos) {
-          derivative_type_ = "curl";
-        }
-        
-        size_t pgfound = expression_.find("phasegrad");
-        if (pgfound!=std::string::npos) {
-          derivative_type_ = "phasegrad";
-        }
-        
-        size_t pdfound = expression_.find("phasediv");
-        if (pdfound!=std::string::npos) {
-          derivative_type_ = "phasediv";
-        }
-        
-        size_t pcfound = expression_.find("phasecurl");
-        if (pcfound!=std::string::npos) {
-          derivative_type_ = "phasecurl";
-        }
-        
         size_t tfound = expression_.find("_t");
         if (tfound!=std::string::npos) {
           derivative_type_ = "time";
         }
+        
+        size_t gfound = expression_.find("grad");
+        if (gfound!=std::string::npos) {
+          if (derivative_type_ == "time") {
+            derivative_type_ = "gradtime";
+          }
+          else {
+            derivative_type_ = "grad";
+          }
+        }
+        
+        size_t dfound = expression_.find("div");
+        if (dfound!=std::string::npos) {
+          if (derivative_type_ == "time") {
+            derivative_type_ = "divtime";
+          }
+          else {
+            derivative_type_ = "div";
+          }
+        }
+        
+        size_t cfound = expression_.find("curl");
+        if (cfound!=std::string::npos) {
+          if (derivative_type_ == "time") {
+            derivative_type_ = "curltime";
+          }
+          else {
+            derivative_type_ = "curl";
+          }
+        }
+        
+        size_t pgfound = expression_.find("phasegrad");
+        if (pgfound!=std::string::npos) {
+          if (derivative_type_ == "time") {
+            derivative_type_ = "phasegradtime";
+          }
+          else {
+            derivative_type_ = "phasegrad";
+          }
+        }
+        
+        size_t pdfound = expression_.find("phasediv");
+        if (pdfound!=std::string::npos) {
+          if (derivative_type_ == "time") {
+            derivative_type_ = "phasedivtime";
+          }
+          else {
+            derivative_type_ = "phasediv";
+          }
+        }
+        
+        size_t pcfound = expression_.find("phasecurl");
+        if (pcfound!=std::string::npos) {
+          if (derivative_type_ == "time") {
+            derivative_type_ = "phasecurltime";
+          }
+          else {
+            derivative_type_ = "phasecurl";
+          }
+        }
+        
+        
       }
       
     }

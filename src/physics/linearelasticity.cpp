@@ -105,12 +105,13 @@ void linearelasticity<EvalT>::volumeResidual() {
       source_dz = functionManager->evaluate("source dz","ip");
     }
     if (use_quadrature_data) {
-      lambda = Vista<EvalT>(wkset->extra_data);
+      mu = Vista<EvalT>(wkset->extra_data);
     }
     else {
-      lambda = functionManager->evaluate("lambda","ip");
+      mu = functionManager->evaluate("mu","ip");
     }
-    mu = functionManager->evaluate("mu","ip");
+    lambda = functionManager->evaluate("lambda","ip");
+    
   }
   
   // fills in stress tensor
@@ -1311,9 +1312,16 @@ std::vector<string> linearelasticity<EvalT>::getDerivedNames() {
 template<class EvalT>
 std::vector<Kokkos::View<EvalT**,ContLayout,AssemblyDevice> > linearelasticity<EvalT>::getDerivedValues() {
   std::vector<View_EvalT2> derived;
-  
-  auto lambda = functionManager->evaluate("lambda","ip");
-  auto mu = functionManager->evaluate("mu","ip");
+
+  // Same lambda and mu as volumeResidual, so derived stress matches the solve.
+  Vista<EvalT> lambda, mu;
+  if (use_quadrature_data) {
+    mu = Vista<EvalT>(wkset->extra_data);
+  }
+  else {
+    mu = functionManager->evaluate("mu","ip");
+  }
+  lambda = functionManager->evaluate("lambda","ip");
   this->computeStress(lambda, mu, false);
   auto stress = stress_vol;
 

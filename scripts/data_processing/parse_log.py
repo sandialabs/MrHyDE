@@ -17,6 +17,7 @@ ITER = re.compile(r"^Iter\s+(\d+),")
 VALUE = re.compile(r"([0-9.eE+-]+) \(")
 UNCONVERGED = "WARNING: Belos linear solve did not converge"
 TIME_STEP = "Beginning Time Step"
+ERROR_NORM = re.compile(r"L2 norm of the error for (\S+) = (\S+)\s+\(time = (\S+)\)")
 
 ITER_TOL_FLOOR = 2
 ITER_TOL_FRAC = 0.15
@@ -77,6 +78,16 @@ def timings(lines):
     return out
 
 
+def error_norms(lines):
+    """{var: [(time, L2 error), ...]} from the 'compute errors' block."""
+    out = {}
+    for line in lines:
+        m = ERROR_NORM.search(line)
+        if m:
+            out.setdefault(m.group(1), []).append((float(m.group(3)), float(m.group(2))))
+    return out
+
+
 def stats(log):
     """Iteration/timing dict, or None if the log is missing or has no solves."""
     log = Path(log)
@@ -115,6 +126,8 @@ def check(solves, mean, imax, log="mrhyde.log", iter_tol=None, res=None,
     s = stats(log)
     if s is None:
         print("Failure: %s has no Belos solves. Is verbosity 10 set?" % log)
+        if res is not None:
+            res.add(False, label, "no Belos solves in %s" % log)
         return 1
 
     # Exact, not a band: a short count means the time loop died early.
