@@ -29,18 +29,20 @@ inline bool anyBlockSettingsRequestsAuxiliary(const Teuchos::ParameterList & sol
 }
 
 // Build edge coordinates for MueLu distance-laplacian aggregation.
-template<class ScalarT, class LO, class GO, class Node, class GidCoordMap>
-Teuchos::RCP<Tpetra::MultiVector<typename Teuchos::ScalarTraits<ScalarT>::coordinateType,LO,GO,Node> >
+template<class ScalarT, class LO, class GO, class Node, class CoordMV>
+Teuchos::RCP<CoordMV>
 buildEdgeAveragedNodeCoords(const Teuchos::RCP<Tpetra::CrsMatrix<ScalarT,LO,GO,Node> > & D0_matrix,
                         const Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > & edge_block_map,
-                        const GidCoordMap & gid_to_coords,
+                        const CoordMV & nodal_coords,
                         const int dimension) {
-  using CoordScalar = typename Teuchos::ScalarTraits<ScalarT>::coordinateType;
-  using CoordMV = Tpetra::MultiVector<CoordScalar,LO,GO,Node>;
+  using CoordScalar = typename CoordMV::scalar_type;
   using CrsMatrix = Tpetra::CrsMatrix<ScalarT,LO,GO,Node>;
+  CoordMV col_coords(D0_matrix->getColMap(), dimension);
+  col_coords.doImport(nodal_coords, Tpetra::Import<LO,GO,Node>(nodal_coords.getMap(), D0_matrix->getColMap()),
+                      Tpetra::INSERT);
+  auto cv = col_coords.getLocalViewHost(Tpetra::Access::ReadOnly);
   Teuchos::RCP<CoordMV> edge_coords = Teuchos::rcp(new CoordMV(edge_block_map, dimension));
   auto view = edge_coords->getLocalViewHost(Tpetra::Access::OverwriteAll);
-  const auto D0_col_map = D0_matrix->getColMap();
   typedef typename CrsMatrix::nonconst_local_inds_host_view_type host_inds_t;
   typedef typename CrsMatrix::nonconst_values_host_view_type    host_vals_t;
   const LO n_rows = static_cast<LO>(edge_block_map->getLocalNumElements());
@@ -51,22 +53,74 @@ buildEdgeAveragedNodeCoords(const Teuchos::RCP<Tpetra::CrsMatrix<ScalarT,LO,GO,N
     host_vals_t row_vals("d0_edge_row_vals", nent);
     D0_matrix->getLocalRowCopy(lid, col_lids, row_vals, nent);
     std::vector<double> acc(dimension, 0.0);
-    int found = 0;
     for (size_t j = 0; j < nent; ++j) {
-      const GO col_gid = D0_col_map->getGlobalElement(col_lids(j));
-      if (col_gid == Teuchos::OrdinalTraits<GO>::invalid()) continue;
-      auto it = gid_to_coords.find(col_gid);
-      if (it == gid_to_coords.end()) continue;
-      for (int d = 0; d < dimension; ++d) acc[d] += it->second[d];
-      ++found;
+      for (int d = 0; d < dimension; ++d) acc[d] += cv(col_lids(j), d);
     }
-    if (found == 0) continue;
-    const double inv = 1.0 / static_cast<double>(found);
+    const double inv = 1.0 / static_cast<double>(nent);
     for (int d = 0; d < dimension; ++d) {
       view(lid, d) = static_cast<CoordScalar>(acc[d] * inv);
     }
   }
   return edge_coords;
+}
+
+// Periodic images of a node differ by a period; keep the one with the smallest coordinate sum.
+template<class GO>
+void keepLowestImage(std::map<GO, std::vector<double> > & lowest, const GO gid,
+                     const std::vector<double> & coord) {
+  auto ins = lowest.emplace(gid, coord);
+  if (!ins.second && std::accumulate(coord.begin(), coord.end(), 0.0) <
+                     std::accumulate(ins.first->second.begin(), ins.first->second.end(), 0.0)) {
+    ins.first->second = coord;
+  }
+}
+
+// Owned coordinates from each node's lowest-sum image over every rank's elements, so all ranks agree.
+template<class LO, class GO, class Node, class CoordMV>
+void fillFromLowestImage(const std::map<GO, std::vector<double> > & lowest, CoordMV & coords) {
+  using Map = Tpetra::Map<LO,GO,Node>;
+  using KeyMV = Tpetra::MultiVector<double,LO,GO,Node>;
+  const Teuchos::RCP<const Map> owned = coords.getMap();
+  const Teuchos::RCP<const Teuchos::Comm<int> > comm = owned->getComm();
+  std::vector<GO> gids;
+  std::vector<double> sums;
+  double localMax = std::numeric_limits<double>::lowest(), globalMax = localMax;
+  for (const auto & kv : lowest) {
+    gids.push_back(kv.first);
+    sums.push_back(std::accumulate(kv.second.begin(), kv.second.end(), 0.0));
+    localMax = std::max(localMax, sums.back());
+  }
+  Teuchos::reduceAll<int, double>(*comm, Teuchos::REDUCE_MAX, 1, &localMax, &globalMax);
+  const Teuchos::RCP<const Map> touched = Teuchos::rcp(new Map(
+    Teuchos::OrdinalTraits<Tpetra::global_size_t>::invalid(), gids, 0, comm));
+  // ABSMAX keeps the largest key, so the smallest sum goes out as the largest positive key.
+  KeyMV key(touched, 1), best(owned, 1), winner(touched, 1);
+  {
+    auto k = key.getLocalViewHost(Tpetra::Access::OverwriteAll);
+    for (size_t i = 0; i < gids.size(); ++i) k(i, 0) = globalMax - sums[i] + 1.0;
+  }
+  Tpetra::Export<LO,GO,Node> toOwned(touched, owned);
+  best.doExport(key, toOwned, Tpetra::ABSMAX);
+  winner.doImport(best, toOwned, Tpetra::INSERT);
+  std::vector<GO> canon;
+  {
+    auto k = key.getLocalViewHost(Tpetra::Access::ReadOnly);
+    auto w = winner.getLocalViewHost(Tpetra::Access::ReadOnly);
+    for (size_t i = 0; i < gids.size(); ++i) {
+      if (k(i, 0) == w(i, 0)) canon.push_back(gids[i]);
+    }
+  }
+  const Teuchos::RCP<const Map> canonMap = Teuchos::rcp(new Map(
+    Teuchos::OrdinalTraits<Tpetra::global_size_t>::invalid(), canon, 0, comm));
+  CoordMV src(canonMap, coords.getNumVectors());
+  {
+    auto s = src.getLocalViewHost(Tpetra::Access::OverwriteAll);
+    for (size_t i = 0; i < canon.size(); ++i) {
+      const std::vector<double> & c = lowest.at(canon[i]);
+      for (size_t d = 0; d < c.size(); ++d) s(i, d) = c[d];
+    }
+  }
+  coords.doExport(src, Tpetra::Export<LO,GO,Node>(canonMap, owned), Tpetra::REPLACE);
 }
 } // namespace
 
@@ -186,6 +240,7 @@ void SolverManager<Node>::completeSetup() {
         dst.M1_matrix = src.M1_matrix;
         dst.nodal_coords = src.nodal_coords;
         dst.nodal_lumped_mass = src.nodal_lumped_mass;
+        dst.edge_nullspace = src.edge_nullspace;
         ctxVec[set]->block = source_context->block;
         ctxVec[set]->pMultigrid = source_context->pMultigrid;
       }
@@ -228,7 +283,7 @@ void SolverManager<Node>::setupBlockTriangularAuxiliary(const size_t & set,
   Teuchos::RCP<panzer::DOFManager> hgrad_dof, hcurl_dof;
   this->buildAuxiliaryGradient(set, cntxt, bases, assembled_mass_matrix, blockMaps,
                                edgeBlock, hgrad_dof, hcurl_dof);
-  this->buildAuxiliaryNodalData(cntxt, bases, hgrad_dof, blockMaps, edgeBlock);
+  this->buildAuxiliaryNodalData(set, cntxt, bases, hgrad_dof, blockMaps, edgeBlock);
   if (bases.p_multigrid) {
     this->buildPMultigridCoarseData(set, cntxt, bases, hcurl_dof, edgeBlock, blockMaps[edgeBlock]);
   }
@@ -257,7 +312,8 @@ void SolverManager<Node>::assembleAuxiliaryMass(const size_t & set,
                                solverList.get<bool>("matrix free", false), std::runtime_error,
       "Auxiliary setup needs an assembled M1: disable sparse mass, lumping, matrix-free.");
   }
-  assembler->getWeightedMass(set, M1_over, diagM1_over);
+  // The check above rules out matrix-free, the only reader of stored element mass.
+  assembler->getWeightedMass(set, M1_over, diagM1_over, /*use_unit_weights=*/ false, /*store_element_mass=*/ false);
 
   assembled_mass_matrix = linalg->getNewMatrix(set);
   linalg->exportMatrixFromOverlapped(set, assembled_mass_matrix, M1_over);
@@ -343,6 +399,8 @@ bool SolverManager<Node>::resolveAuxiliaryBases(const Teuchos::RCP<LinearSolverC
       hgrad_order = refmaxwellSetupList.template get<int>("hgrad basis order");
     if (refmaxwellSetupList.isParameter("hcurl basis order"))
       hcurl_order = refmaxwellSetupList.template get<int>("hcurl basis order");
+    if (refmaxwellSetupList.isParameter("periodic edge nullspace"))
+      bases.periodic_nullspace = refmaxwellSetupList.template get<bool>("periodic edge nullspace");
   } else if (needs_distance_laplacian_coords) {
     hgrad_basis = dl_hgrad_basis;
     hcurl_basis = dl_hcurl_basis;
@@ -633,38 +691,148 @@ void SolverManager<Node>::buildAuxiliaryCurl(const size_t & set,
 
 // Nodal coordinates, lumped nodal mass, and the edge coordinates MueLu aggregates on.
 template<class Node>
-void SolverManager<Node>::buildAuxiliaryNodalData(const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
+void SolverManager<Node>::buildAuxiliaryNodalData(const size_t & set,
+                                                 const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
                                                  const AuxiliaryBasisSpec & bases,
                                                  const Teuchos::RCP<panzer::DOFManager> & hgrad_dof,
                                                  const std::vector<Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > > & blockMaps,
                                                  const size_t edgeBlock) {
   const Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > nodal_map = cntxt->refMaxwell.D0_matrix->getDomainMap();
   const Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > edge_block_map = blockMaps[edgeBlock];
-  const std::map<GO, std::vector<double> > gid_to_coords = this->computeAuxiliaryNodalData(
-    hgrad_dof, bases.hgrad_name, bases.hgrad_order, nodal_map,
-    cntxt->refMaxwell.nodal_coords, cntxt->refMaxwell.nodal_lumped_mass);
+  this->computeAuxiliaryNodalData(hgrad_dof, bases.hgrad_name, bases.hgrad_order, nodal_map,
+                                  cntxt->refMaxwell.nodal_coords, cntxt->refMaxwell.nodal_lumped_mass);
 
   if (cntxt->block.dof_coords.size() != blockMaps.size()) {
     cntxt->block.dof_coords.assign(blockMaps.size(), Teuchos::null);
   }
   auto edge_coords = buildEdgeAveragedNodeCoords<ScalarT,LO,GO,Node>(
-    cntxt->refMaxwell.D0_matrix, edge_block_map, gid_to_coords, dimension);
+    cntxt->refMaxwell.D0_matrix, edge_block_map, *cntxt->refMaxwell.nodal_coords, dimension);
+
+  // A periodic node has one coordinate for both faces, so D0 times coords and the edge averages wrap there;
+  // both come from each element's own nodes instead. No nullspace with the flag off or if an owned edge has no owned element.
+  if (settings->sublist("Mesh").isSublist("Periodic BCs")) {
+    EdgeNullspaceOutputs<Node> out;
+    out.row_coords = edge_coords.getRawPtr();
+    const EdgeNullspace<Node> ens = this->buildEdgeNullspace(cntxt->refMaxwell.D0_matrix, hgrad_dof,
+      bases.hgrad_name, bases.hgrad_order,
+      [&](const size_t b, const LO elem, std::vector<GO> & gids) {
+        const std::vector<GO> all = disc->getGIDs(set, b, elem);
+        gids.clear();
+        for (const int off : disc->offsets[set][b][edgeBlock]) gids.push_back(all[off]);
+      }, out);
+    if (ens.unreached == 0 && bases.periodic_nullspace) cntxt->refMaxwell.edge_nullspace = ens.nullspace;
+  }
   cntxt->block.dof_coords[edgeBlock] = edge_coords;
   debugger->print("**** setupBlockTriangularAuxiliary: populated block.dof_coords[edgeBlock=" +
                   std::to_string(edgeBlock) + "] length " +
                   std::to_string(edge_coords->getGlobalLength()));
-
-
-  
 }
 
 // ========================================================================================
 // ========================================================================================
 
-// Coordinates and lumped mass of the H(grad) DOFs on nodal_map; returns GID to coordinates.
+// Element-local DOF coordinates stay unwrapped across a periodic face.
 template<class Node>
-std::map<GO, std::vector<double> >
-SolverManager<Node>::computeAuxiliaryNodalData(const Teuchos::RCP<panzer::DOFManager> & hgrad_dof,
+template<class EdgeGids>
+EdgeNullspace<Node>
+SolverManager<Node>::buildEdgeNullspace(const matrix_RCP & D0,
+                                        const Teuchos::RCP<panzer::DOFManager> & hgrad_dof,
+                                        const std::string & hgrad_name,
+                                        const int hgrad_order,
+                                        const EdgeGids & edgeGids,
+                                        const EdgeNullspaceOutputs<Node> & out) {
+  typedef Intrepid2::CellTools<PHX::Device::execution_space> AuxCellTools;
+  const Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > rows = D0->getRowMap();
+  const Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > cols = D0->getColMap();
+  const size_t n_rows = rows->getLocalNumElements();
+  vector_RCP nullspace = Teuchos::rcp(new LA_MultiVector(rows, dimension));
+  std::vector<bool> done(n_rows, false);
+  std::vector<double> row_mean(out.row_coords != nullptr ? n_rows * dimension : 0, 0.0);
+  std::vector<bool> have_mean(n_rows, false);
+  {
+    auto ns = nullspace->getLocalViewHost(Tpetra::Access::ReadWrite);
+    auto lcl = D0->getLocalMatrixHost();
+    std::vector<GO> elem_gids, dof_gids, edge_gids;
+    for (size_t b = 0; b < mesh->block_names.size(); ++b) {
+      const std::string & block_name = mesh->block_names[b];
+      const size_t num_elem = disc->my_elements[b].extent(0);
+      if (num_elem == 0) continue;
+      vector<size_t> elem_ids(num_elem);
+      for (size_t e = 0; e < num_elem; ++e) elem_ids[e] = disc->my_elements[b](e);
+      DRV pts = mesh->getMyNodes(b, elem_ids);
+      // Above order 1 the DOFs sit off the vertices, and Panzer orders a field's GIDs by entity, not by basis index.
+      std::vector<int> offs;
+      if (hgrad_order > 1) {
+        const basis_RCP basis = disc->getBasis(dimension, mesh->cell_topo[b], "HGRAD", hgrad_order);
+        DRV ref("hgrad dof pts", basis->getCardinality(), dimension);
+        basis->getDofCoords(ref);
+        DRV phys("hgrad phys dof pts", num_elem, basis->getCardinality(), dimension);
+        AuxCellTools::mapToPhysicalFrame(phys, ref, pts, *(mesh->cell_topo[b]));
+        pts = phys;
+        offs = hgrad_dof->getGIDFieldOffsets(block_name, hgrad_dof->getFieldNum(hgrad_name));
+      }
+      auto pts_h = Kokkos::create_mirror_view(pts);
+      Kokkos::deep_copy(pts_h, pts);
+      for (size_t e = 0; e < num_elem; ++e) {
+        const LO elem = disc->my_elements[b](e);
+        hgrad_dof->getElementGIDs(elem, elem_gids, block_name);
+        dof_gids.clear();
+        if (offs.empty()) {
+          dof_gids.assign(elem_gids.begin(),
+                          elem_gids.begin() + std::min(static_cast<size_t>(pts_h.extent(1)), elem_gids.size()));
+        }
+        for (const int off : offs) dof_gids.push_back(elem_gids[off]);
+        const size_t npts = dof_gids.size();
+        edgeGids(b, elem, edge_gids);
+        for (size_t n = 0; out.dof_coords != nullptr && n < npts; ++n) {
+          std::vector<double> coord(dimension);
+          for (int d = 0; d < dimension; ++d) coord[d] = pts_h(e, n, d);
+          keepLowestImage(*out.dof_coords, dof_gids[n], coord);
+        }
+        for (const GO gid : edge_gids) {
+          const LO lid = rows->getLocalElement(gid);
+          if (lid == Teuchos::OrdinalTraits<LO>::invalid() || done[lid]) continue;
+          const auto row = lcl.row(lid);
+          std::vector<double> acc(dimension, 0.0);
+          int found = 0;
+          for (LO k = 0; k < row.length; ++k) {
+            const GO ngid = cols->getGlobalElement(row.colidx(k));
+            const size_t n = std::find(dof_gids.begin(), dof_gids.end(), ngid) - dof_gids.begin();
+            if (n == npts) continue;
+            for (int d = 0; d < dimension; ++d) {
+              ns(lid, d) += row.value(k) * pts_h(e, n, d);
+              acc[d] += pts_h(e, n, d);
+            }
+            ++found;
+          }
+          for (int d = 0; !row_mean.empty() && found > 0 && d < dimension; ++d) {
+            row_mean[lid * dimension + d] = acc[d] * (1.0 / static_cast<double>(found));
+          }
+          have_mean[lid] = found > 0;
+          done[lid] = true;
+        }
+      }
+    }
+  }
+  if (out.row_coords != nullptr) {
+    auto rc = out.row_coords->getLocalViewHost(Tpetra::Access::ReadWrite);
+    for (size_t lid = 0; lid < n_rows; ++lid) {
+      for (int d = 0; have_mean[lid] && d < dimension; ++d) rc(lid, d) = row_mean[lid * dimension + d];
+    }
+  }
+  GO missing = std::count(done.begin(), done.end(), false);
+  EdgeNullspace<Node> result;
+  result.nullspace = nullspace;
+  Teuchos::reduceAll<int, GO>(*(rows->getComm()), Teuchos::REDUCE_SUM, 1, &missing, &result.unreached);
+  return result;
+}
+
+// ========================================================================================
+// ========================================================================================
+
+// Coordinates and lumped mass of the H(grad) DOFs on nodal_map.
+template<class Node>
+void SolverManager<Node>::computeAuxiliaryNodalData(const Teuchos::RCP<panzer::DOFManager> & hgrad_dof,
                                                const std::string & hgrad_name,
                                                const int hgrad_order,
                                                const Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > & nodal_map,
@@ -673,7 +841,6 @@ SolverManager<Node>::computeAuxiliaryNodalData(const Teuchos::RCP<panzer::DOFMan
   // Nodal coordinates on D0 domain (Hgrad) for RefMaxwell nullspace / mesh info.
   coords = Teuchos::rcp(
     new Tpetra::MultiVector<typename Teuchos::ScalarTraits<ScalarT>::coordinateType,LO,GO,Node>(nodal_map, dimension));
-  auto coords_2d = coords->getLocalViewHost(Tpetra::Access::OverwriteAll);
 
   typedef Intrepid2::CellTools<PHX::Device::execution_space> AuxCellTools;
   typedef Intrepid2::FunctionSpaceTools<PHX::Device::execution_space> AuxFuncTools;
@@ -689,7 +856,7 @@ SolverManager<Node>::computeAuxiliaryNodalData(const Teuchos::RCP<panzer::DOFMan
   mass_og->putScalar(0.0);
   auto mass_og_view = mass_og->getLocalViewHost(Tpetra::Access::ReadWrite);
 
-  std::map<GO, std::vector<double> > gid_to_coords;
+  std::map<GO, std::vector<double> > lowest;
   for (size_t block = 0; block < mesh->block_names.size(); ++block) {
     const std::string block_name = mesh->block_names[block];
     const size_t num_elem = disc->my_elements[block].extent(0);
@@ -740,11 +907,9 @@ SolverManager<Node>::computeAuxiliaryNodalData(const Teuchos::RCP<panzer::DOFMan
         hgrad_dof->getElementGIDs(local_elem_id, elem_dofs, block_name);
         for (int i = 0; i < nB; ++i) {
           const GO gid = elem_dofs[offs[i]];
-          if (gid_to_coords.find(gid) == gid_to_coords.end()) {
-            std::vector<double> coord(dimension, 0.0);
-            for (int d = 0; d < dimension; ++d) coord[d] = phys_h(e, i, d);
-            gid_to_coords[gid] = coord;
-          }
+          std::vector<double> coord(dimension, 0.0);
+          for (int d = 0; d < dimension; ++d) coord[d] = phys_h(e, i, d);
+          keepLowestImage(lowest, gid, coord);
           const LO og_lid = og_map->getLocalElement(gid);
           if (og_lid == Teuchos::OrdinalTraits<LO>::invalid()) continue;
           ScalarT acc = 0.0;
@@ -761,11 +926,9 @@ SolverManager<Node>::computeAuxiliaryNodalData(const Teuchos::RCP<panzer::DOFMan
       hgrad_dof->getElementGIDs(local_elem_id, elem_dofs, block_name);
       const size_t num_nodes = static_cast<size_t>(nodes_h.extent(1));
       for (size_t n = 0; n < elem_dofs.size() && n < num_nodes; ++n) {
-        if (gid_to_coords.find(elem_dofs[n]) == gid_to_coords.end()) {
-          std::vector<double> coord(dimension, 0.0);
-          for (int d = 0; d < dimension; ++d) coord[d] = nodes_h(e, n, d);
-          gid_to_coords[elem_dofs[n]] = coord;
-        }
+        std::vector<double> coord(dimension, 0.0);
+        for (int d = 0; d < dimension; ++d) coord[d] = nodes_h(e, n, d);
+        keepLowestImage(lowest, elem_dofs[n], coord);
         const LO og_lid = og_map->getLocalElement(elem_dofs[n]);
         if (og_lid == Teuchos::OrdinalTraits<LO>::invalid()) continue;
         ScalarT acc = 0.0;
@@ -794,12 +957,7 @@ SolverManager<Node>::computeAuxiliaryNodalData(const Teuchos::RCP<panzer::DOFMan
 
   GO missing_coords = 0;
   for (LO lid = 0; lid < static_cast<LO>(nodal_map->getLocalNumElements()); ++lid) {
-    GO gid = nodal_map->getGlobalElement(lid);
-    auto it = gid_to_coords.find(gid);
-    if (it == gid_to_coords.end()) { ++missing_coords; continue; }
-    for (int d = 0; d < dimension; ++d) {
-      coords_2d(lid, d) = it->second[d];
-    }
+    if (lowest.find(nodal_map->getGlobalElement(lid)) == lowest.end()) ++missing_coords;
   }
   {
     // Nodes left at the origin would silently corrupt distance-based aggregation.
@@ -809,7 +967,7 @@ SolverManager<Node>::computeAuxiliaryNodalData(const Teuchos::RCP<panzer::DOFMan
     TEUCHOS_TEST_FOR_EXCEPTION(global_missing > 0, std::runtime_error,
       "RefMaxwell setup: " << global_missing << " nodes have no coordinates.");
   }
-  return gid_to_coords;
+  fillFromLowestImage<LO,GO,Node>(lowest, *coords);
 }
 
 // ========================================================================================
@@ -1004,16 +1162,7 @@ void SolverManager<Node>::setupDiscretizedParamMass() {
   }
   
 
-  vector_RCP assembled_diag;
-  if (param_riesz.apply == "iterative") {
-    assembled_diag = Teuchos::rcp(new LA_MultiVector(*diagParamMass, Teuchos::Copy));
-  }
-  
-  // Before fillComplete: the owned matrix has no entry in a row the assembly never
-  // reached, so the missing diagonal has to be inserted rather than replaced.
-  this->completeParamRieszDiagonal(paramMass, diagParamMass);
-  
-  if (compute_matrix) {
+  if (compute_matrix && !paramMass->isFillComplete()) {
     linalg->fillComplete(paramMass);
   }
   
@@ -1021,35 +1170,48 @@ void SolverManager<Node>::setupDiscretizedParamMass() {
     linalg->writeMatrixToFile(paramMass, param_riesz.file);
   }
   
+  matrix_RCP P;
+  if (!this->restrictParamMetric(P)) {
+    paramMass = Teuchos::null;
+    diagParamMass = Teuchos::null;
+    return;
+  }
+  
   Teuchos::RCP<MrHyDE_ParamRiesz> riesz;
   size_t dropped_zeros = 0;
   // Only the exact form needs a solver; the diagonal is inverted entrywise.
   if (param_riesz.apply == "exact") {
-    matrix_RCP factored = paramMass;
+    matrix_RCP factored = P;
     // The parameter graph spans the whole mesh, so outside the metric's blocks it stores zeros.
     if (param_riesz.drop_zeros) {
       factored = block_prec::detail::filterCopyCrs<Node>(
-        *paramMass, paramMass->getRowMap(), paramMass->getColMap(), paramMass->getDomainMap(),
-        paramMass->getRangeMap(), block_prec::detail::KeepAllRows(),
+        *P, P->getRowMap(), P->getColMap(), P->getDomainMap(),
+        P->getRangeMap(), block_prec::detail::KeepAllRows(),
         block_prec::detail::DropExactZeros());
-      dropped_zeros = paramMass->getGlobalNumEntries() - factored->getGlobalNumEntries();
+      dropped_zeros = P->getGlobalNumEntries() - factored->getGlobalNumEntries();
     }
-    riesz = Teuchos::rcp(new MrHyDE_ParamRiesz(paramMass, param_riesz.solver, factored));
+    riesz = Teuchos::rcp(new MrHyDE_ParamRieszExact(P, param_riesz.solver, factored));
   }
   else if (param_riesz.apply == "iterative") {
-    riesz = this->buildIterativeParamRiesz(assembled_diag);
+    riesz = this->buildIterativeParamRiesz(P);
   }
   
-  params->setParamMass(diagParamMass, riesz);
+  const vector_RCP D = params->toControl(diagParamMass);
+  params->setParamMass(D, riesz);
   
   if (verbosity >= 5 && Comm->getRank() == 0) {
     const auto nblocks_used = std::count(include_block.begin(), include_block.end(), true);
     std::cout << "[RieszMap] P = " << param_riesz.l2_weight << "*M + " << param_riesz.semi_weight
               << "*S over " << nblocks_used << " of " << include_block.size() << " blocks, apply "
               << param_riesz.apply << ", dim " << paramMass->getGlobalNumRows()
+              << (P != paramMass ? ", control rows " + std::to_string(P->getGlobalNumRows()) : "")
               << (param_riesz.drop_zeros ? ", -" + std::to_string(dropped_zeros) + " zeros" : "")
               << std::endl;
   }
+  
+  // The metric keeps what it applies; the full matrix and diagonal are needed only during setup.
+  paramMass = Teuchos::null;
+  diagParamMass = Teuchos::null;
   
   debugger->print("**** Finished SolverManager::setupDiscretizedParamMass()");
   
@@ -1231,49 +1393,6 @@ vector<bool> SolverManager<Node>::resolveParamRieszMetric() {
                              "Riesz map: a seminorm cannot be lumped; unset lump mass");
 
   return include_block;
-}
-
-// ========================================================================================
-// Dofs outside the metric's blocks carry no control; give them the mean live diagonal so P is invertible.
-// ========================================================================================
-
-template<class Node>
-void SolverManager<Node>::completeParamRieszDiagonal(matrix_RCP & riesz, vector_RCP & diag) {
-
-  // Single rank already fillComplete'd this matrix in getParamMass; reopen so dead-row diagonals insert.
-  if (riesz->isFillComplete()) { riesz->resumeFill(); }
-
-  auto dview = diag->template getLocalView<HostDevice>(Tpetra::Access::ReadWrite);
-  
-  ScalarT local_sum = 0.0;
-  GO local_live = 0;
-  for (size_t i=0; i<dview.extent(0); ++i) {
-    if (dview(i,0) != 0.0) { local_sum += dview(i,0); ++local_live; }
-  }
-  
-  ScalarT global_sum = 0.0;
-  GO global_live = 0;
-  Teuchos::reduceAll<int,ScalarT>(*Comm, Teuchos::REDUCE_SUM, 1, &local_sum, &global_sum);
-  Teuchos::reduceAll<int,GO>(*Comm, Teuchos::REDUCE_SUM, 1, &local_live, &global_live);
-  
-  TEUCHOS_TEST_FOR_EXCEPTION(global_live == 0, std::runtime_error,
-                             "Riesz map: the operator assembled nothing");
-  
-  const ScalarT fill = global_sum/static_cast<ScalarT>(global_live);
-  
-  for (size_t i=0; i<dview.extent(0); ++i) {
-    if (dview(i,0) != 0.0) { continue; }
-    dview(i,0) = fill;
-    const GO grow = riesz->getRowMap()->getGlobalElement(i);
-    riesz->insertGlobalValues(grow, Teuchos::tuple<GO>(grow), Teuchos::tuple<ScalarT>(fill));
-  }
-  
-  const GO global_dead = static_cast<GO>(diag->getGlobalLength()) - global_live;
-  if (global_dead > 0 && verbosity >= 5 && Comm->getRank() == 0) {
-    std::cout << "[RieszMap] " << global_dead << " dofs outside the metric's blocks given diagonal "
-              << fill << std::endl;
-  }
-  
 }
 
 //========================================================================

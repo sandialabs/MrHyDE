@@ -321,7 +321,7 @@ void AnalysisManager::run(std::string &analysis_type) {
     bool writesens = settings_->sublist("Analysis").get<bool>("write gradient to file", false);
     if (writesens) {
       string filebase = settings_->sublist("Analysis").get<string>("gradient storage file", "grad");
-      this->writeOptVectorToFile(sens, filebase);
+      this->writeOptVectorToFile(sens, filebase, false);
     }
   }
   else if (analysis_type == "forward+adjoint") {
@@ -330,7 +330,7 @@ void AnalysisManager::run(std::string &analysis_type) {
     bool writesens = settings_->sublist("Analysis").get<bool>("write gradient to file", false);
     if (writesens) {
       string filebase = settings_->sublist("Analysis").get<string>("gradient storage file", "grad");
-      this->writeOptVectorToFile(sens, filebase);
+      this->writeOptVectorToFile(sens, filebase, false);
     }
   }
   else if (analysis_type == "dry run") {
@@ -798,7 +798,7 @@ void AnalysisManager::ROLSolve()
   if (settings_->sublist("Analysis").get("save parameters to file",false) ) {
     string filebase = settings_->sublist("Analysis").get("parameters file","params");
     MrHyDE_OptVector xtmp = params_->getCurrentVector();
-    xtmp.print(filebase);
+    this->writeOptVectorToFile(xtmp, filebase);
   }
 }
 
@@ -838,6 +838,17 @@ void AnalysisManager::ROL2Solve()
 
   // Generate data and get objective
   obj = Teuchos::rcp(new ROL::Objective_MILO<RealT>(solver_, postproc_, params_));
+
+  int write_freq = settings_->sublist("Analysis").get<int>("parameter write frequency", 0);
+  if (write_freq > 0 && settings_->sublist("Analysis").get<bool>("write parameters to file", false)) {
+    TEUCHOS_TEST_FOR_EXCEPTION(!binaryParameterFiles(settings_->sublist("Analysis"), "parameter storage format")
+                               || params_->num_active_params > 0,
+                               std::runtime_error, "Error: 'parameter write frequency' needs 'parameter storage format: binary' "
+                               "and no active scalar parameters; text and scalar files are rewritten in place, so a run stopped "
+                               "during a write would leave parts of two controls.");
+    string filebase = settings_->sublist("Analysis").get<string>("parameter storage file", "params");
+    obj->setControlWriter(write_freq, [this, filebase](MrHyDE_OptVector & xk) { this->writeOptVectorToFile(xk, filebase); });
+  }
 
   MrHyDE_OptVector xtmp = params_->getCurrentVector();
 
@@ -944,7 +955,9 @@ void AnalysisManager::ROL2Solve()
   // Teuchos::Time timer("Optimization Time", true);
 
   // Construct ROL problem.
-  ROL::Ptr<ROL::Problem<RealT>> rolProblem = ROL::makePtr<ROL::Problem<RealT>>(obj, x);
+  // Passing g keeps ROL from building it as x->dual().clone(), which applies the Riesz map and fills x's dual buffer.
+  Teuchos::RCP<ROL::Vector<ScalarT>> g = dynamic_cast<const MrHyDE_OptVector &>(*x).dualClone();
+  ROL::Ptr<ROL::Problem<RealT>> rolProblem = ROL::makePtr<ROL::Problem<RealT>>(obj, x, g);
   // rolProblem->check(true, *outStream);
   if (bound_vars)
   {
@@ -956,6 +969,10 @@ void AnalysisManager::ROL2Solve()
 
   // Run algorithm.
   rolSolver.solve(*outStream);
+
+  // ROL's last trial point may have been rejected: load the final iterate before writing or plotting it.
+  MrHyDE_OptVector xfinal = Teuchos::dyn_cast<MrHyDE_OptVector >(*x);
+  params_->updateParams(xfinal);
 
   // ScalarT optTime = timer.stop();
 
@@ -988,7 +1005,7 @@ void AnalysisManager::ROL2Solve()
   if (settings_->sublist("Analysis").get("save parameters to file",false) ) {
     string filebase = settings_->sublist("Analysis").get("parameters file","params");
     MrHyDE_OptVector xtmp = params_->getCurrentVector();
-    xtmp.print(filebase);
+    this->writeOptVectorToFile(xtmp, filebase);
   }
 }
 
@@ -1503,6 +1520,7 @@ void AnalysisManager::restartSolve()
   {
     disc_params_ = params_->getDiscretizedParams();
     this->recoverSolution(disc_params_, data_type, param_file, disc_param_file);
+    params_->updateParams(disc_params_);
   }
   if (scalar_param_file != "none")
   {
@@ -1527,6 +1545,25 @@ void AnalysisManager::restartSolve()
   { // don't solver_ anything, but produce visualization
     std::cout << "Unknown restart mode: " << mode << std::endl;
   }
+}
+
+// ========================================================================================
+// Throws, on every rank, the message of the lowest rank that failed; returns when no rank failed.
+// ========================================================================================
+
+static void throwFirstError(const Teuchos::Comm<int> & comm, const string & mine) {
+  const int size = comm.getSize();
+  int rank = mine.empty() ? size : comm.getRank();
+  int first = size;
+  Teuchos::reduceAll(comm, Teuchos::REDUCE_MIN, 1, &rank, &first);
+  if (first == size) {
+    return;
+  }
+  int len = comm.getRank() == first ? static_cast<int>(mine.size()) : 0;
+  Teuchos::broadcast(comm, first, 1, &len);
+  string text = comm.getRank() == first ? mine : string(len, ' ');
+  Teuchos::broadcast(comm, first, len, &text[0]);
+  TEUCHOS_TEST_FOR_EXCEPTION(true, std::runtime_error, text);
 }
 
 // ========================================================================================
@@ -1599,8 +1636,13 @@ MrHyDE_OptVector AnalysisManager::recoverParametersFromFile() {
   // Are they dynamic?
   bool have_dyn_field = currparams.haveDynamicField();
   
+  const bool binary = have_field && binaryParameterFiles(settings_->sublist("Analysis"), "parameter recovery format");
+  if (binary) {
+    field_params = this->readParametersBinary(currparams, paramfilebase);
+  }
+
   // Read in from file if present
-  if (have_field) {
+  if (have_field && !binary) {
     if (have_dyn_field) {
       std::vector<ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > > currfield = currparams.getField();
       size_t numparams = currfield.size();
@@ -1608,16 +1650,14 @@ MrHyDE_OptVector AnalysisManager::recoverParametersFromFile() {
         std::stringstream ss;
         ss << paramfilebase << ".field." << t << ".mm";
         
-        vector_RCP vec = solver_->linalg->readParameterVectorFromFile(ss.str());
-        field_params.push_back(vec);
+        field_params.push_back(params_->toControl(solver_->linalg->readParameterVectorFromFile(ss.str())));
       }
     }
     else {
       std::stringstream ss;
       ss << paramfilebase << ".field.0.mm";
       
-      vector_RCP vec = solver_->linalg->readParameterVectorFromFile(ss.str());
-      field_params.push_back(vec);
+      field_params.push_back(params_->toControl(solver_->linalg->readParameterVectorFromFile(ss.str())));
     }
   }
   
@@ -1629,7 +1669,7 @@ MrHyDE_OptVector AnalysisManager::recoverParametersFromFile() {
 // ========================================================================================
 // ========================================================================================
 
-void AnalysisManager::writeOptVectorToFile(MrHyDE_OptVector & vec, string & filebase) {
+void AnalysisManager::writeOptVectorToFile(MrHyDE_OptVector & vec, const string & filebase, const bool control) {
   // First, scalar parameters
   
   // Does the current vector have scalars?
@@ -1682,6 +1722,19 @@ void AnalysisManager::writeOptVectorToFile(MrHyDE_OptVector & vec, string & file
   // Are they dynamic?
   bool have_dyn_field = vec.haveDynamicField();
   
+  if (have_field && binaryParameterFiles(settings_->sublist("Analysis"), "parameter storage format")) {
+    this->writeParametersBinary(vec, filebase);
+    return;
+  }
+
+  // Files hold every parameter row.
+  auto writeControlToFile = [&](ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > slab, string & name) {
+    if (params_->control_map.is_null()) { solver_->linalg->writeROLVectorToFile(slab, name); return; }
+    vector_RCP full = solver_->linalg->getNewParamVector();
+    params_->fromControl(*slab->getVector(), *full, control);
+    solver_->linalg->writeVectorToFile(full, name);
+  };
+
   // Write to file - each processors only stores a piece of the field
   if (have_field) {
     std::vector<ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > > currfield = vec.getField();
@@ -1691,18 +1744,222 @@ void AnalysisManager::writeOptVectorToFile(MrHyDE_OptVector & vec, string & file
         std::stringstream ss;
         ss << filebase << ".field." << t << ".mm";
         string filename = ss.str();
-        ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > currvec = currfield[t];
-        solver_->linalg->writeROLVectorToFile(currvec, filename);
+        writeControlToFile(currfield[t], filename);
       }
     }
     else {
       std::stringstream ss;
       ss << filebase << ".field.0.mm";
       string filename = ss.str();
-      ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > currvec = currfield[0];
-      solver_->linalg->writeROLVectorToFile(currvec, filename);
+      writeControlToFile(currfield[0], filename);
       
     }
   }
   
+}
+
+// ========================================================================================
+// Each rank removes its own file from dir, then rank 0 removes dir; a missing dir is not an error.
+// ========================================================================================
+
+static void removeParameterDirectory(const Teuchos::Comm<int> & comm, const string & dir) {
+  const string mine = dir + "/r" + std::to_string(comm.getRank()) + ".bin";
+  string msg;
+  if (std::remove(mine.c_str()) != 0 && errno != ENOENT) {
+    msg = "Error: could not remove '" + mine + "': " + std::strerror(errno);
+  }
+  throwFirstError(comm, msg);
+  // Files left by a writer with more ranks have no owner here; rank 0 removes them one by one.
+  if (comm.getRank() == 0 && ::rmdir(dir.c_str()) != 0 && errno != ENOENT) {
+    if (DIR * d = ::opendir(dir.c_str())) {
+      while (const struct dirent * e = ::readdir(d)) {
+        const string entry = e->d_name;
+        if (entry != "." && entry != "..") {
+          std::remove((dir + "/" + entry).c_str());
+        }
+      }
+      ::closedir(d);
+    }
+    if (::rmdir(dir.c_str()) != 0) {
+      msg = "Error: could not remove the directory '" + dir + "': " + std::strerror(errno);
+    }
+  }
+  throwFirstError(comm, msg);
+}
+
+// ========================================================================================
+// Each rank writes the rows its slabs own, with their global ids; nothing moves between ranks.
+// ========================================================================================
+
+void AnalysisManager::writeParametersBinary(MrHyDE_OptVector & vec, const string & filebase) {
+  Teuchos::TimeMonitor localtimer(*solver_->linalg->writefiletimer);
+  const Teuchos::Comm<int> & comm = *comm_;
+  // Written into a fresh directory that rank 0 renames into place: one rename instead of one per rank, which the file
+  // system serializes on the shared directory. No half-written set has the real name; the set it replaces stays as .old.
+  const string dir = filebase + ".field";
+  const string tmp = dir + ".tmp";
+  const string old = dir + ".old";
+  const string name = tmp + "/r" + std::to_string(comm.getRank()) + ".bin";
+  std::vector<ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > > slabs = vec.getField();
+
+  long long rank0[2] = {0, 0};
+  if (comm.getRank() == 0) {
+    struct stat st;
+    rank0[0] = static_cast<long long>(newParameterDumpId());
+    rank0[1] = ::stat(dir.c_str(), &st) == 0 ? 1 : 0;
+  }
+  Teuchos::broadcast(comm, 0, 2, rank0);
+  const long long dump_id = rank0[0];
+  const bool have_dir = rank0[1] != 0;
+
+  // A .tmp left by an interrupted write goes first.
+  removeParameterDirectory(comm, tmp);
+  string msg;
+  if (comm.getRank() == 0 && ::mkdir(tmp.c_str(), 0777) != 0) {
+    msg = "Error: could not create the directory '" + tmp + "': " + std::strerror(errno);
+  }
+  throwFirstError(comm, msg);
+
+  try {
+    const Teuchos::ArrayView<const GO> gids = slabs[0]->getVector()->getMap()->getLocalElementList();
+    const std::vector<int64_t> ids(gids.begin(), gids.end());
+    ParameterFileHeader header;
+    header.num_ranks = static_cast<uint64_t>(comm.getSize());
+    header.rank = static_cast<uint64_t>(comm.getRank());
+    header.global_rows = static_cast<uint64_t>(params_->param_owned_map->getGlobalNumElements());
+    header.local_rows = ids.size();
+    header.num_steps = slabs.size();
+    header.layout_check = params_->layout_check;
+    header.dump_id = static_cast<uint64_t>(dump_id);
+    ParameterFileWriter file(name, header, ids);
+    std::vector<double> values(ids.size());
+    for (size_t t=0; t<slabs.size(); ++t) {
+      Teuchos::ArrayRCP<const ScalarT> data = slabs[t]->getVector()->getData(0);
+      if (static_cast<size_t>(data.size()) != values.size()) {
+        throw std::runtime_error("time step " + std::to_string(t) + " has " + std::to_string(data.size())
+                                 + " rows on this rank, time step 0 has " + std::to_string(values.size()));
+      }
+      std::copy(data.begin(), data.end(), values.begin());
+      file.writeStep(t, values.data());
+    }
+    file.close();
+  }
+  catch (const std::exception & e) {
+    msg = "Error: could not write the parameter file '" + name + "': " + e.what();
+  }
+  throwFirstError(comm, msg);
+  if (have_dir) {
+    removeParameterDirectory(comm, old);
+  }
+  if (comm.getRank() == 0) {
+    if (have_dir && std::rename(dir.c_str(), old.c_str()) != 0) {
+      msg = "Error: could not rename '" + dir + "' to '" + old + "': " + std::strerror(errno);
+    }
+    else if (std::rename(tmp.c_str(), dir.c_str()) != 0) {
+      msg = "Error: could not rename '" + tmp + "' to '" + dir + "': " + std::strerror(errno);
+    }
+  }
+  throwFirstError(comm, msg);
+}
+
+// ========================================================================================
+// Rows the file does not hold keep the current slab's values, the initial field.
+// ========================================================================================
+
+vector<AnalysisManager::vector_RCP> AnalysisManager::readParametersBinary(MrHyDE_OptVector & current,
+                                                                         const string & filebase) {
+  Teuchos::TimeMonitor localtimer(*solver_->linalg->readfiletimer);
+  const Teuchos::Comm<int> & comm = *comm_;
+  int use_old = 0;
+  if (comm.getRank() == 0) {
+    struct stat st;
+    use_old = ::stat((filebase + ".field").c_str(), &st) != 0 && ::stat((filebase + ".field.old").c_str(), &st) == 0;
+  }
+  Teuchos::broadcast(comm, 0, 1, &use_old);
+  if (comm.getRank() == 0 && use_old && verbosity_ >= 5) {
+    cout << filebase << ".field not found; reading " << filebase << ".field.old, the control written before it" << endl;
+  }
+  const string dir = filebase + (use_old ? ".field.old" : ".field");
+  const string name = dir + "/r" + std::to_string(comm.getRank()) + ".bin";
+  std::vector<ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > > slabs = current.getField();
+  const uint64_t num_steps = current.haveDynamicField() ? slabs.size() : 1;
+  const uint64_t global_rows = static_cast<uint64_t>(params_->param_owned_map->getGlobalNumElements());
+
+  std::unique_ptr<ParameterFileReader> file;
+  string msg;
+  try {
+    file.reset(new ParameterFileReader(name));
+  }
+  catch (const std::exception & e) {
+    msg = "Error: could not read the parameter file '" + name + "': " + e.what();
+  }
+  // Checked before the first reduction, so rank 0's header message wins over a file missing on a higher rank.
+  if (file) {
+    const ParameterFileHeader & head = file->header();
+    if (head.num_ranks != static_cast<uint64_t>(comm.getSize())) {
+      msg = "Error: parameter file '" + name + "' was written on " + std::to_string(head.num_ranks)
+            + " ranks; this run has " + std::to_string(comm.getSize())
+            + ". Binary parameter files must be read on the writer's rank count and mesh decomposition.";
+    }
+    else if (head.global_rows != global_rows || head.num_steps != num_steps) {
+      msg = "Error: parameter file '" + name + "' was written for " + std::to_string(head.global_rows)
+            + " parameter rows and " + std::to_string(head.num_steps) + " time steps; this run has "
+            + std::to_string(global_rows) + " rows and " + std::to_string(num_steps) + " time steps.";
+    }
+    else if (head.layout_check != params_->layout_check) {
+      msg = "Error: parameter file '" + name + "' was written with a different mesh decomposition.";
+    }
+  }
+  throwFirstError(comm, msg);
+  const ParameterFileHeader & head = file->header();
+
+  long long id = static_cast<long long>(head.dump_id), lowest = 0, highest = 0;
+  Teuchos::reduceAll(comm, Teuchos::REDUCE_MIN, 1, &id, &lowest);
+  Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &id, &highest);
+  TEUCHOS_TEST_FOR_EXCEPTION(lowest != highest, std::runtime_error,
+                             "Error: the files '" + dir + "/r*.bin' come from different runs.");
+
+  std::vector<int64_t> ids;
+  try {
+    ids = file->ids();
+  }
+  catch (const std::exception & e) {
+    msg = "Error: could not read the parameter file '" + name + "': " + e.what();
+  }
+  throwFirstError(comm, msg);
+
+  // The ids are the writer's rows, whatever their partition; one export puts them on this run's parameter map.
+  const Tpetra::global_size_t INVALID = Teuchos::OrdinalTraits<Tpetra::global_size_t>::invalid();
+  const Teuchos::Array<GO> gids(ids.begin(), ids.end());
+  const Teuchos::RCP<const LA_Map> file_map = Teuchos::rcp(new LA_Map(INVALID, gids(), 0,
+                                                                      params_->param_owned_map->getComm()));
+  const Tpetra::Export<LO,GO,SolverNode> to_full(file_map, params_->param_owned_map);
+  // Damaged ids would otherwise drop or merge rows without a message.
+  int missing = to_full.isLocallyComplete() ? 0 : 1, any_missing = 0;
+  Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &missing, &any_missing);
+  TEUCHOS_TEST_FOR_EXCEPTION(any_missing != 0 || !file_map->isOneToOne(), std::runtime_error,
+                             "Error: the files '" + dir + "/r*.bin' hold row ids that do not match this run's parameter map.");
+
+  vector<vector_RCP> field;
+  std::vector<double> values(ids.size());
+  for (size_t t=0; t<num_steps; ++t) {
+    try {
+      file->readStep(t, values.data());
+    }
+    catch (const std::exception & e) {
+      msg = "Error: could not read the parameter file '" + name + "': " + e.what();
+    }
+    throwFirstError(comm, msg);
+
+    LA_MultiVector from_file(file_map, 1, false);
+    {
+      Teuchos::ArrayRCP<ScalarT> data = from_file.getDataNonConst(0);
+      std::copy(values.begin(), values.end(), data.begin());
+    }
+    vector_RCP full = Teuchos::rcp(new LA_MultiVector(params_->param_owned_map, 1));
+    params_->fromControl(*slabs[t]->getVector(), *full, true);
+    full->doExport(from_file, to_full, Tpetra::REPLACE);
+    field.push_back(params_->toControl(full));
+  }
+  return field;
 }

@@ -46,6 +46,10 @@ void SolverManager<Node>::projectDirichlet(const size_t & set) {
     // explicitly in the input file for now (State boundary L2 linear solver)
     linalg->linearSolverBoundaryL2(set, glmass, glrhs, glfixedDOF_soln);
     linalg->importVectorToOverlapped(set, fixedDOF_soln[set], glfixedDOF_soln);
+    // Static data is projected once, so the boundary matrix the context keeps is never read again.
+    if (staticDirichletData[set]) {
+      linalg->context_BndryL2[set]->release();
+    }
     
   }
   
@@ -138,17 +142,6 @@ void SolverManager<Node>::setDirichlet(const size_t & set, vector_RCP & u) {
   
   debugger->print("**** Finished SolverManager::setDirichlet");
   
-}
-
-// ========================================================================================
-// ========================================================================================
-
-template<class Node>
-Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > SolverManager<Node>::setInitialParams() {
-  vector_RCP initial = linalg->getNewOverlappedParamVector();
-  ScalarT value = 2.0;
-  initial->putScalar(value);
-  return initial;
 }
 
 // ========================================================================================

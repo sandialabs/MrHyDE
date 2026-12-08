@@ -1,0 +1,16 @@
+%YAML 1.1
+---
+ANONYMOUS:
+  print timers: true
+  Mesh input file: input_off.yaml
+  Physics input file: input_off.yaml
+  Discretization input file: input_off.yaml
+  Parameters input file: input_off.yaml
+  Functions input file: input_off.yaml
+  Solver input file: input_off.yaml
+  Analysis input file: input_off.yaml
+  Postprocess input file: input_off.yaml
+  Solver:
+    use direct solver: false
+    preconditioner reuse type: update
+...
