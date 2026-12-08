@@ -1,0 +1,95 @@
+%YAML 1.1
+---
+ANONYMOUS:
+  debug level: 0
+  verbosity: 0
+  Mesh:
+    dimension: 3
+    shape: hex
+    xmin: 0.0
+    xmax: 1.00000000000000000e+00
+    ymin: 0.0
+    ymax: 1.00000000000000000e+00
+    zmin: 0.0
+    zmax: 0.5
+    NX: 4
+    NY: 4
+    NZ: 2
+    Xprocs: 2
+    Yprocs: 2
+    Zprocs: 1
+    blocknames: eblock-0_0_0
+  Physics:
+    physics set names: "Eeqn, Beqn"
+    Eeqn:
+      modules: maxwell
+      active variables: E
+      Initial conditions:
+        'E[x]': '0.0'
+        'E[y]': '0.0'
+        'E[z]': 'sin(pi*x)*sin(pi*y)'
+      Dirichlet conditions:
+        Ex:
+          all boundaries: '0.0'
+        Ey:
+          all boundaries: '0.0'
+        Ez:
+          all boundaries: '0.0'
+    Beqn:
+      modules: maxwell
+      active variables: B
+      Initial conditions:
+        'B[x]': '0.0'
+        'B[y]': '0.0'
+        'B[z]': '0.0'
+  Discretization:
+    Eeqn:
+      order:
+        E: 1
+      quadrature: 2
+      side quadrature: 2
+    Beqn:
+      order:
+        B: 1
+      quadrature: 2
+      side quadrature: 2
+  Functions:
+    permittivity: '1.0'
+    permeability: '1.0'
+    current x: '0.0'
+    current y: '0.0'
+    current z: '0.0'
+    conductivity: '0.0'
+  Solver:
+    solver: 'transient'
+    transient BDF order: 1
+    transient Butcher tableau: FWE
+    workset size: 100
+    nonlinear TOL: 1.0e-07
+    linear TOL: 1.0e-14
+    max nonlinear iters: 1
+    max linear iters: 500
+    final time: 5.000000000000e-01
+    number of steps: 16
+    initial type: L2-projection
+    use basis database: true
+    use mass database: true
+    matrix free: false
+    use custom PCG: true
+    lump mass: false
+    use sparsifying mass quadrature: true
+    fully explicit: true
+    sparse mass format: false
+  Analysis:
+    analysis type: forward
+  Postprocess:
+    compute errors: true
+    record start time: 4.843750000000e-01
+    True solutions:
+        'E[x]': '0.0'
+        'E[y]': '0.0'
+        'E[z]': 'sin(pi*x)*sin(pi*y)*cos((pi*sqrt(2.0))*t)'
+        'B[x]': '-(pi/(pi*sqrt(2.0)))*sin(pi*x)*cos(pi*y)*sin((pi*sqrt(2.0))*t)'
+        'B[y]': '(pi/(pi*sqrt(2.0)))*cos(pi*x)*sin(pi*y)*sin((pi*sqrt(2.0))*t)'
+        'B[z]': '0.0'
+...
