@@ -18,6 +18,14 @@ VALUE = re.compile(r"([0-9.eE+-]+) \(")
 UNCONVERGED = "WARNING: Belos linear solve did not converge"
 TIME_STEP = "Beginning Time Step"
 ERROR_NORM = re.compile(r"L2 norm of the error for (\S+) = (\S+)\s+\(time = (\S+)\)")
+CALLS = re.compile(r"[0-9.eE+-]+ \(([0-9.eE+]+)\)")
+# Belos's final summary: "Number of Iterations = 24 < 500" ("==" at the limit).
+SOLVE_ITERS = re.compile(r"Number of Iterations = (\d+) [<=>]+ (\d+)")
+FLOAT = r"[-+]?\d\.\d+e[-+]\d+"
+TR_KEYS = ("iter", "value", "gnorm", "snorm", "delta", "nfval", "ngrad", "tr_flag", "iterCG", "flagCG")
+TR_ROW = re.compile(r"^\s*(\d+)" + (r"\s+(%s)" % FLOAT) * 4 + r"\s+(\d+)" * 5 + r"\s*$")
+ROL_ROW = re.compile(r"^\s*(\d+)\s+(%s)\s+(%s)" % (FLOAT, FLOAT))
+STEP_RTOL = 1.0e-6   # ROL prints seven significant digits
 
 ITER_TOL_FLOOR = 2
 ITER_TOL_FRAC = 0.15
@@ -86,6 +94,48 @@ def error_norms(lines):
         if m:
             out.setdefault(m.group(1), []).append((float(m.group(3)), float(m.group(2))))
     return out
+
+
+def timer_calls(lines, label):
+    """Calls to the TimeMonitor timer 'label' (first column), or None."""
+    for line in lines:
+        parts = re.split(r"\s{2,}", line.rstrip(), maxsplit=1)
+        if len(parts) == 2 and parts[0] == label:
+            c = CALLS.findall(parts[1])
+            return int(float(c[0])) if c else None
+    return None
+
+
+def solve_iterations(lines, limit):
+    """Iterations of every Belos solve whose final summary (verbosity 8 bit) shows the limit 'limit'."""
+    out = []
+    for line in lines:
+        m = SOLVE_ITERS.search(line)
+        if m and int(m.group(2)) == limit:
+            out.append(int(m.group(1)))
+    return out
+
+
+def trust_region_rows(lines):
+    """ROL trust-region table rows after iteration 0, as dicts keyed by TR_KEYS."""
+    rows = []
+    for line in lines:
+        m = TR_ROW.match(line)
+        if m:
+            g = m.groups()
+            rows.append(dict(zip(TR_KEYS, [int(g[0])] + [float(v) for v in g[1:5]] + [int(v) for v in g[5:]])))
+    return rows
+
+
+def rol_rows(lines):
+    """(value, gnorm) of every ROL iteration row, iteration 0 included."""
+    return [(float(m.group(2)), float(m.group(3))) for m in map(ROL_ROW.match, lines) if m]
+
+
+def step_difference(ref, row):
+    """Largest relative difference in value, gnorm and snorm of two trust_region_rows rows."""
+    return max(abs(ref[k] - row[k]) / abs(ref[k]) if ref[k] != 0.0 else abs(row[k])
+               for k in ("value", "gnorm", "snorm"))
 
 
 def stats(log):
