@@ -8,6 +8,11 @@
 
 #include <Ifpack2_Factory.hpp>
 #include <Teuchos_XMLParameterListHelpers.hpp>
+#include <Tpetra_ComputeGatherMap.hpp>
+#include <Tpetra_TieBreak.hpp>
+#include <Zoltan2_XpetraCrsMatrixAdapter.hpp>
+#include <Zoltan2_PartitioningProblem.hpp>
+#include <Zoltan2_PartitioningHelpers.hpp>
 
 namespace {
 
@@ -64,13 +69,99 @@ wrapParamCrs(const Teuchos::RCP<Tpetra::CrsMatrix<ScalarT,LO,GO,Node> > & A) {
   return Teuchos::rcp(new Xpetra::CrsMatrixWrap<ScalarT,LO,GO,Node>(xc));
 }
 
+// Ranks to hold the control rows, from global values only so every rank agrees; 0 keeps the mesh layout.
+inline int paramRieszRanks(const int setting, const int min_rows, const GO nrows, const int nranks) {
+  if (setting < 0 || nranks == 1 || nrows == 0) return 0;
+  GO want = (setting > 0) ? GO(setting) : GO(nranks);
+  if (min_rows > 0) want = std::min<GO>(want, std::max<GO>(1, nrows / min_rows));
+  return static_cast<int>(std::min<GO>(std::min<GO>(nranks, nrows), want));
+}
+
+// A GID listed by several ranks goes to the lowest of them.
+struct LowestRankTieBreak : public Tpetra::Details::TieBreak<LO,GO> {
+  std::size_t selectedIndex(GO, const std::vector<std::pair<int,LO> > & pid_lid) const override {
+    return static_cast<std::size_t>(std::min_element(pid_lid.begin(), pid_lid.end()) - pid_lid.begin());
+  }
+};
+
+// A's rows on to_new's target map, left globally indexed so fillComplete finds the column owners in the new domain map.
+template<class Node>
+Teuchos::RCP<Tpetra::CrsMatrix<ScalarT,LO,GO,Node> >
+importParamRows(const Tpetra::CrsMatrix<ScalarT,LO,GO,Node> & A, const Tpetra::Import<LO,GO,Node> & to_new) {
+  auto B = Teuchos::rcp(new Tpetra::CrsMatrix<ScalarT,LO,GO,Node>(to_new.getTargetMap(), A.getGlobalMaxNumRowEntries()));
+  B->doImport(A, to_new, Tpetra::INSERT);
+  return B;
+}
+
+// A's rows split into k parts by Zoltan's hypergraph partitioner on A's sparsity; part p goes to rank p.
+template<class Node>
+Teuchos::RCP<const Tpetra::Map<LO,GO,Node> >
+partitionRows(const Teuchos::RCP<const Tpetra::CrsMatrix<ScalarT,LO,GO,Node> > & A, const int k) {
+  using Adapter = Zoltan2::XpetraCrsMatrixAdapter<Tpetra::CrsMatrix<ScalarT,LO,GO,Node> >;
+  Adapter adapter(A);
+  Teuchos::ParameterList zlist;
+  zlist.set("algorithm", "phg");
+  zlist.set("num_global_parts", k);
+  Teuchos::ParameterList & zoltan = zlist.sublist("zoltan_parameters");
+  zoltan.set("DEBUG_LEVEL", "0");
+  zoltan.set("REMAP", "0");
+  Zoltan2::PartitioningProblem<Adapter> problem(&adapter, &zlist, A->getComm());
+  problem.solve();
+  Teuchos::ArrayRCP<GO> mine;
+  Zoltan2::getImportList(problem.getSolution(), &adapter, mine);
+  std::vector<GO> gids(mine.getRawPtr(), mine.getRawPtr() + mine.size());
+  std::sort(gids.begin(), gids.end());
+  return Teuchos::rcp(new Tpetra::Map<LO,GO,Node>(Teuchos::OrdinalTraits<Tpetra::global_size_t>::invalid(),
+    Teuchos::ArrayView<const GO>(gids), A->getRowMap()->getIndexBase(), A->getComm()));
+}
+
 } // namespace
 
 // ========================================================================================
 // ========================================================================================
 
 template<class Node>
-Teuchos::RCP<MrHyDE_ParamRiesz> SolverManager<Node>::buildIterativeParamRiesz(const vector_RCP & assembled_diag) {
+bool SolverManager<Node>::restrictParamMetric(matrix_RCP & P) {
+
+  using Map = Tpetra::Map<LO,GO,Node>;
+  const Teuchos::RCP<const Map> pmap = paramMass->getRowMap();
+  std::vector<GO> gids;
+  {
+    auto d = diagParamMass->getLocalViewHost(Tpetra::Access::ReadOnly);
+    for (size_t i = 0; i < d.extent(0); ++i) {
+      if (d(i,0) != 0.0) gids.push_back(pmap->getGlobalElement(static_cast<LO>(i)));
+    }
+  }
+  const Teuchos::RCP<const Map> ctrl_map = Teuchos::rcp(new Map(
+    Teuchos::OrdinalTraits<Tpetra::global_size_t>::invalid(), Teuchos::ArrayView<const GO>(gids),
+    pmap->getIndexBase(), pmap->getComm()));
+  const GO nctrl = static_cast<GO>(ctrl_map->getGlobalNumElements()), nrows = static_cast<GO>(pmap->getGlobalNumElements());
+  TEUCHOS_TEST_FOR_EXCEPTION(nctrl == 0, std::runtime_error, "Riesz map: the operator assembled nothing");
+  P = paramMass;
+  if (nctrl == nrows) return true;
+  // Analysis types verified on a control that leaves rows out; add another only after verifying it.
+  const std::set<std::string> verified = {"adjoint", "forward+adjoint", "ROL", "ROL2", "hessian"};
+  const std::string atype = settings->sublist("Analysis").get<std::string>("analysis type", "forward");
+  if (verified.count(atype) == 0) {
+    TEUCHOS_TEST_FOR_EXCEPTION(atype == "ROLStoch" || atype == "HDSA", std::runtime_error,
+      "Riesz map: analysis type '" << atype << "' applies the metric to a control on every parameter row, "
+      "but the metric covers " << nctrl << " of " << nrows << " rows. Remove 'Solver: Parameter Riesz map: "
+      "blocks' (or regularize on every block), or use analysis type ROL or ROL2.");
+    if (verbosity >= 5 && Comm->getRank() == 0) {
+      std::cout << "[RieszMap] not built: analysis type '" << atype << "' never applies it" << std::endl;
+    }
+    return false;
+  }
+  params->setControlMap(ctrl_map);
+  P = restrictParamCrs<Node>(*paramMass, ctrl_map, *diagParamMass, ctrl_map);
+  return true;
+}
+
+// ========================================================================================
+// ========================================================================================
+
+template<class Node>
+Teuchos::RCP<MrHyDE_ParamRiesz> SolverManager<Node>::buildIterativeParamRiesz(const matrix_RCP & P) {
 
   debugger->print("**** Starting SolverManager::buildIterativeParamRiesz()");
   static Teuchos::RCP<Teuchos::Time> setuptimer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::ParamRiesz::setup()");
@@ -79,19 +170,31 @@ Teuchos::RCP<MrHyDE_ParamRiesz> SolverManager<Node>::buildIterativeParamRiesz(co
   using Map = Tpetra::Map<LO,GO,Node>;
   using CoordMV = Tpetra::MultiVector<typename Teuchos::ScalarTraits<ScalarT>::coordinateType,LO,GO,Node>;
   const Teuchos::RCP<const Map> pmap = paramMass->getRowMap();
+  const Teuchos::RCP<const Map> live_map = P->getRowMap();
+  matrix_RCP P_live = P;
 
-  // The padded rows are diagonal, so the metric splits into the control block and a diagonal.
-  std::vector<GO> live_gids;
-  {
-    auto d = assembled_diag->getLocalViewHost(Tpetra::Access::ReadOnly);
-    for (size_t i = 0; i < d.extent(0); ++i) {
-      if (d(i,0) != 0.0) live_gids.push_back(pmap->getGlobalElement(static_cast<LO>(i)));
+  // The control rows move to nparts ranks, cut along the couplings of P; nparts == 0 keeps the mesh layout.
+  const int nparts = paramRieszRanks(param_riesz.ranks, param_riesz.min_rows_per_rank,
+                                     static_cast<GO>(live_map->getGlobalNumElements()), pmap->getComm()->getSize());
+  Teuchos::RCP<const Map> edge_map = live_map;
+  Teuchos::RCP<const Tpetra::Import<LO,GO,Node> > to_new;
+  if (nparts > 0) {
+    edge_map = (nparts == 1) ? Tpetra::Details::computeGatherMap(live_map, Teuchos::null) : partitionRows<Node>(P_live, nparts);
+    to_new = Teuchos::rcp(new Tpetra::Import<LO,GO,Node>(live_map, edge_map));
+    P_live = importParamRows<Node>(*P_live, *to_new);
+    P_live->fillComplete(edge_map, edge_map);
+  }
+  if (verbosity >= 5) {
+    const GO here = static_cast<GO>(edge_map->getLocalNumElements());
+    const GO holds = (here > 0) ? 1 : 0;
+    GO most = 0, holders = 0;
+    Teuchos::reduceAll<int, GO>(*(pmap->getComm()), Teuchos::REDUCE_MAX, 1, &here, &most);
+    Teuchos::reduceAll<int, GO>(*(pmap->getComm()), Teuchos::REDUCE_SUM, 1, &holds, &holders);
+    if (Comm->getRank() == 0) {
+      std::cout << "[RieszMap] control rows on " << holders << " of " << Comm->getSize()
+                << " ranks, at most " << most << " per rank" << std::endl;
     }
   }
-  const Teuchos::RCP<const Map> live_map = Teuchos::rcp(new Map(
-    Teuchos::OrdinalTraits<Tpetra::global_size_t>::invalid(), Teuchos::ArrayView<const GO>(live_gids),
-    pmap->getIndexBase(), pmap->getComm()));
-  matrix_RCP P_live = restrictParamCrs<Node>(*paramMass, live_map, *assembled_diag, live_map);
 
   Teuchos::RCP<Tpetra::Operator<ScalarT,LO,GO,Node> > prec;
   if (param_riesz.prec == "Jacobi") {
@@ -114,8 +217,8 @@ Teuchos::RCP<MrHyDE_ParamRiesz> SolverManager<Node>::buildIterativeParamRiesz(co
     {
       auto t = touched.getLocalViewHost(Tpetra::Access::ReadWrite);
       auto lcl = D0->getLocalMatrixHost();
-      for (size_t i = 0; i < live_gids.size(); ++i) {
-        const auto row = lcl.row(D0->getRowMap()->getLocalElement(live_gids[i]));
+      for (const GO gid : live_map->getLocalElementList()) {
+        const auto row = lcl.row(D0->getRowMap()->getLocalElement(gid));
         for (LO k = 0; k < row.length; ++k) t(row.colidx(k), 0) = 1.0;
       }
     }
@@ -133,11 +236,32 @@ Teuchos::RCP<MrHyDE_ParamRiesz> SolverManager<Node>::buildIterativeParamRiesz(co
       Teuchos::OrdinalTraits<Tpetra::global_size_t>::invalid(), Teuchos::ArrayView<const GO>(node_gids),
       nodal_map->getIndexBase(), nodal_map->getComm()));
     matrix_RCP D0_live = restrictParamCrs<Node>(*D0, live_map, live_nodes, live_node_map);
+    Teuchos::RCP<const Map> node_map = live_node_map;
+    if (nparts > 0) {
+      // Each control node goes to the lowest rank holding one of its edges.
+      D0_live = importParamRows<Node>(*D0_live, *to_new);
+      std::vector<GO> held;
+      {
+        typename LA_CrsMatrix::global_inds_host_view_type inds;
+        typename LA_CrsMatrix::values_host_view_type vals;
+        for (LO i = 0; i < static_cast<LO>(edge_map->getLocalNumElements()); ++i) {
+          D0_live->getGlobalRowView(edge_map->getGlobalElement(i), inds, vals);
+          held.insert(held.end(), inds.data(), inds.data() + inds.extent(0));
+        }
+      }
+      std::sort(held.begin(), held.end());
+      held.erase(std::unique(held.begin(), held.end()), held.end());
+      const Teuchos::RCP<const Map> held_map = Teuchos::rcp(new Map(
+        Teuchos::OrdinalTraits<Tpetra::global_size_t>::invalid(), Teuchos::ArrayView<const GO>(held),
+        live_node_map->getIndexBase(), live_node_map->getComm()));
+      node_map = Tpetra::createOneToOne<LO,GO,Node>(held_map, LowestRankTieBreak());
+      D0_live->fillComplete(node_map, edge_map);
+    }
 
-    Teuchos::RCP<CoordMV> coords_live = Teuchos::rcp(new CoordMV(live_node_map, coords->getNumVectors()));
-    coords_live->doImport(*coords, Tpetra::Import<LO,GO,Node>(nodal_map, live_node_map), Tpetra::INSERT);
-    vector_RCP ns_live = Teuchos::rcp(new LA_MultiVector(live_map, nullspace->getNumVectors()));
-    ns_live->doImport(*nullspace, Tpetra::Import<LO,GO,Node>(pmap, live_map), Tpetra::INSERT);
+    Teuchos::RCP<CoordMV> coords_live = Teuchos::rcp(new CoordMV(node_map, coords->getNumVectors()));
+    coords_live->doImport(*coords, Tpetra::Import<LO,GO,Node>(nodal_map, node_map), Tpetra::INSERT);
+    vector_RCP ns_live = Teuchos::rcp(new LA_MultiVector(edge_map, nullspace->getNumVectors()));
+    ns_live->doImport(*nullspace, Tpetra::Import<LO,GO,Node>(pmap, edge_map), Tpetra::INSERT);
 
     // P vanishes on gradients except for its mass term, so P serves as RefMaxwell's mass matrices.
     Teuchos::RCP<Teuchos::ParameterList> mlist = Teuchos::getParametersFromXmlFile(param_riesz.xml);
@@ -155,10 +279,13 @@ Teuchos::RCP<MrHyDE_ParamRiesz> SolverManager<Node>::buildIterativeParamRiesz(co
       Teuchos::rcp_static_cast<Xpetra::Operator<ScalarT,LO,GO,Node> >(refmaxwell)));
   }
 
-  const std::string krylov = (param_riesz.krylov == "GMRES") ? "Pseudo Block GMRES" : "Pseudo Block CG";
   debugger->print("**** Finished SolverManager::buildIterativeParamRiesz()");
-  return Teuchos::rcp(new MrHyDE_ParamRiesz(paramMass, P_live, diagParamMass, prec, krylov, param_riesz.belos,
-                                            verbosity, param_riesz.strict));
+  // A reduced control follows its metric only when the metric spans every rank; fewer ranks would hold all of it.
+  if (nparts == pmap->getComm()->getSize() && !params->control_map.is_null()) {
+    params->setControlMap(edge_map);
+    return Teuchos::rcp(new MrHyDE_ParamRieszIterative(P_live, P_live, prec, param_riesz, verbosity));
+  }
+  return Teuchos::rcp(new MrHyDE_ParamRieszIterative(P, P_live, prec, param_riesz, verbosity));
 }
 
 // ========================================================================================
@@ -174,6 +301,9 @@ void SolverManager<Node>::buildParamGradient(matrix_RCP & D0,
   using CoordMV = Tpetra::MultiVector<typename Teuchos::ScalarTraits<ScalarT>::coordinateType,LO,GO,Node>;
   const Teuchos::RCP<const Map> pmap = paramMass->getRowMap();
   const int porder = params->discretized_param_basis_orders[params->discretized_param_usebasis[0]];
+  const int hgrad_order = (param_riesz.hgrad_order == 0) ? porder : param_riesz.hgrad_order;
+  TEUCHOS_TEST_FOR_EXCEPTION(hgrad_order > porder, std::runtime_error,
+    "Riesz map: 'hgrad order' " << hgrad_order << " is above the control's order " << porder << ".");
   const std::string hgrad_name = "riesz_hgrad", hcurl_name = "riesz_hcurl";
 
   Teuchos::RCP<panzer::ConnManager> conn = mesh->getSTKConnManager();
@@ -187,7 +317,7 @@ void SolverManager<Node>::buildParamGradient(matrix_RCP & D0,
     std::string block_name = mesh->block_names[block];
     topo_RCP cellTopo = mesh->getCellTopology(block_name);
     hgrad_dof->addField(block_name, hgrad_name, Teuchos::rcp(new panzer::Intrepid2FieldPattern(
-      disc->getBasis(dimension, cellTopo, "HGRAD", 1))), panzer::FieldType::CG);
+      disc->getBasis(dimension, cellTopo, "HGRAD", hgrad_order))), panzer::FieldType::CG);
     hcurl_dof->addField(block_name, hcurl_name, Teuchos::rcp(new panzer::Intrepid2FieldPattern(
       disc->getBasis(dimension, cellTopo, "HCURL", porder))), panzer::FieldType::CG);
   }
@@ -259,68 +389,28 @@ void SolverManager<Node>::buildParamGradient(matrix_RCP & D0,
   D0 = block_prec::detail::filterCopyCrs<Node>(*D0_aux, pmap, D0_aux->getColMap(), D0_aux->getDomainMap(),
                                                pmap, rows, block_prec::detail::KeepAllEntries());
 
-  // Node coordinates as any element sees them; each constant field from one element's own
-  // coordinates, which stay unwrapped across a periodic face where D0 times coords does not.
+  // Node coordinates: each node's lowest-sum periodic image, the same on every rank.
   const Teuchos::RCP<const Map> nodal_map = D0->getDomainMap();
   std::map<GO, std::vector<double> > gid_to_coords;
-  nullspace = Teuchos::rcp(new LA_MultiVector(pmap, dimension));
-  std::vector<bool> done(n_rows, false);
-  {
-    auto ns = nullspace->getLocalViewHost(Tpetra::Access::ReadWrite);
-    auto lcl = D0->getLocalMatrixHost();
-    const Teuchos::RCP<const Map> d0_cols = D0->getColMap();
-    for (size_t b = 0; b < mesh->block_names.size(); ++b) {
-      const std::string & block_name = mesh->block_names[b];
-      const size_t num_elem = disc->my_elements[b].extent(0);
-      if (num_elem == 0) continue;
-      vector<size_t> elem_ids(num_elem);
-      for (size_t e = 0; e < num_elem; ++e) elem_ids[e] = disc->my_elements[b](e);
-      DRV elem_nodes = mesh->getMyNodes(b, elem_ids);
-      auto nodes_h = Kokkos::create_mirror_view(elem_nodes);
-      Kokkos::deep_copy(nodes_h, elem_nodes);
-      const size_t num_nodes = nodes_h.extent(1);
-      const std::vector<int> prm_off = params->paramDOF->getGIDFieldOffsets(block_name, 0);
-      for (size_t e = 0; e < num_elem; ++e) {
-        std::vector<GO> node_gids, prm_gids;
-        hgrad_dof->getElementGIDs(disc->my_elements[b](e), node_gids, block_name);
-        params->paramDOF->getElementGIDs(disc->my_elements[b](e), prm_gids, block_name);
-        for (size_t n = 0; n < node_gids.size() && n < num_nodes; ++n) {
-          if (gid_to_coords.find(node_gids[n]) == gid_to_coords.end()) {
-            std::vector<double> c(dimension);
-            for (int d = 0; d < dimension; ++d) c[d] = nodes_h(e, n, d);
-            gid_to_coords[node_gids[n]] = c;
-          }
-        }
-        for (size_t j = 0; j < prm_off.size(); ++j) {
-          const LO lid = pmap->getLocalElement(prm_gids[prm_off[j]]);
-          if (lid == Teuchos::OrdinalTraits<LO>::invalid() || done[lid]) continue;
-          const auto row = lcl.row(lid);
-          const size_t nmax = std::min(num_nodes, node_gids.size());
-          for (LO k = 0; k < row.length; ++k) {
-            const GO ngid = d0_cols->getGlobalElement(row.colidx(k));
-            const size_t n = std::find(node_gids.begin(), node_gids.begin() + nmax, ngid) - node_gids.begin();
-            if (n == nmax) continue;
-            for (int d = 0; d < dimension; ++d) ns(lid, d) += row.value(k) * nodes_h(e, n, d);
-          }
-          done[lid] = true;
-        }
-      }
-    }
-  }
-  GO missing = std::count(done.begin(), done.end(), false), global_missing = 0;
-  Teuchos::reduceAll<int, GO>(*(pmap->getComm()), Teuchos::REDUCE_SUM, 1, &missing, &global_missing);
-  TEUCHOS_TEST_FOR_EXCEPTION(global_missing > 0, std::runtime_error,
-    "Riesz map: " << global_missing << " owned control edges touch no element this rank owns; "
+  EdgeNullspaceOutputs<Node> out;
+  out.dof_coords = &gid_to_coords;
+  const EdgeNullspace<Node> ens = this->buildEdgeNullspace(D0, hgrad_dof, hgrad_name, hgrad_order,
+    [&](const size_t b, const LO elem, std::vector<GO> & gids) {
+      std::vector<GO> prm_gids;
+      params->paramDOF->getElementGIDs(elem, prm_gids, mesh->block_names[b]);
+      gids.clear();
+      for (const int off : params->paramDOF->getGIDFieldOffsets(mesh->block_names[b], 0)) gids.push_back(prm_gids[off]);
+    }, out);
+  nullspace = ens.nullspace;
+  TEUCHOS_TEST_FOR_EXCEPTION(ens.unreached > 0, std::runtime_error,
+    "Riesz map: " << ens.unreached << " owned control edges touch no element this rank owns; "
     "the iterative RefMaxwell metric cannot build their nullspace. Use apply = exact, or repartition.");
 
   coords = Teuchos::rcp(new CoordMV(nodal_map, dimension));
   {
-    auto c = coords->getLocalViewHost(Tpetra::Access::OverwriteAll);
     GO missing_nodes = 0;
     for (LO lid = 0; lid < static_cast<LO>(nodal_map->getLocalNumElements()); ++lid) {
-      auto it = gid_to_coords.find(nodal_map->getGlobalElement(lid));
-      if (it == gid_to_coords.end()) { ++missing_nodes; continue; }
-      for (int d = 0; d < dimension; ++d) c(lid, d) = it->second[d];
+      if (gid_to_coords.find(nodal_map->getGlobalElement(lid)) == gid_to_coords.end()) ++missing_nodes;
     }
     GO global_missing_nodes = 0;
     Teuchos::reduceAll<int, GO>(*(nodal_map->getComm()), Teuchos::REDUCE_SUM, 1, &missing_nodes, &global_missing_nodes);
@@ -328,4 +418,5 @@ void SolverManager<Node>::buildParamGradient(matrix_RCP & D0,
       "Riesz map: " << global_missing_nodes << " owned nodes have no coordinates from an "
       "owned element; the iterative RefMaxwell metric needs them. Use apply = exact, or repartition.");
   }
+  fillFromLowestImage<LO,GO,Node>(gid_to_coords, *coords);
 }

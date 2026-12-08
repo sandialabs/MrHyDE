@@ -1,0 +1,16 @@
+%YAML 1.1
+---
+ANONYMOUS:
+  Mesh input file: input_batch.yaml
+  Physics input file: input_batch.yaml
+  Discretization input file: input_batch.yaml
+  Parameters input file: input_batch.yaml
+  Functions input file: input_batch.yaml
+  Solver input file: input_batch.yaml
+  Analysis input file: input_batch.yaml
+  Postprocess input file: input_batch.yaml
+  Solver:
+    Parameter Riesz map:
+      Iterative Settings:
+        slabs per solve: 1
+...

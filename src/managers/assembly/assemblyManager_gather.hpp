@@ -69,9 +69,8 @@ void AssemblyManager<Node>::performGather(const size_t & current_set, const size
     if (param_sol.size() > 0) {
       this->performGather(current_set, block, grp, param_sol[0], 4, 0);
     }
-    if (param_dot.size() > 0) {
-      this->performGather(current_set, block, grp, param_dot[0], 9, 0);
-    }
+    TEUCHOS_TEST_FOR_EXCEPTION(param_dot.size() > 0, std::runtime_error,
+                               "Error: the time derivative of a discretized parameter is not computed.");
   }
 }
 
@@ -137,9 +136,8 @@ void AssemblyManager<Node>::performBoundaryGather(const size_t & current_set, co
     if (param_sol.size() > 0) {
       this->performBoundaryGather(current_set, block, grp, param_sol[0], 4, 0);
     }
-    if (param_dot.size() > 0) {
-      this->performBoundaryGather(current_set, block, grp, param_dot[0], 9, 0);
-    }
+    TEUCHOS_TEST_FOR_EXCEPTION(param_dot.size() > 0, std::runtime_error,
+                               "Error: the time derivative of a discretized parameter is not computed.");
   }
 }
 

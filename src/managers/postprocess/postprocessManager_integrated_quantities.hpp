@@ -112,7 +112,7 @@ void PostprocessManager<Node>::computeIntegratedQuantities(vector<vector_RCP> &c
   // Grab slices of Kokkos Views and push to AssembleDevice one time (each)
   vector<Kokkos::View<ScalarT *, AssemblyDevice>> params_kv;
 
-  auto Psol = params->getDiscretizedParams();
+  auto Psol = params->getDiscretizedParamsOver();
   auto p_kv = Psol->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
   auto pslice = Kokkos::subview(p_kv, Kokkos::ALL(), 0);
 
@@ -139,6 +139,10 @@ void PostprocessManager<Node>::computeIntegratedQuantities(vector<vector_RCP> &c
     // does not necessarily match the global block ID
 
     size_t globalBlock = integratedQuantities[iLocal][0].block; // all IQs with same first index share a block
+
+    // Evaluate functions of t at the solution's time, not the last stage time the solve left in the workset.
+    const ScalarT stage_time = assembler->wkset[globalBlock]->time;
+    assembler->wkset[globalBlock]->setTime(currenttime);
 
     vector<ScalarT> allsums; // For the final results after summing over MPI processes
 
@@ -260,6 +264,8 @@ void PostprocessManager<Node>::computeIntegratedQuantities(vector<vector_RCP> &c
       }
       std::cout << std::endl;
     }
+
+    assembler->wkset[globalBlock]->setTime(stage_time);
 
     // need to put in the right place now (accessible to the residual) and
     // update any parameters which depend on the IQs

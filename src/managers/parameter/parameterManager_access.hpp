@@ -47,35 +47,6 @@ int ParameterManager<Node>::getNumParams(const std::string & type) {
 }
 
 // ========================================================================================
-// return the discretized parameters as vector for use with ROL (deprecated)
-// ========================================================================================
-
-template<class Node>
-vector<ScalarT> ParameterManager<Node>::getDiscretizedParamsVector() {
-  int numDParams = this->getNumParams(4);
-  vector<ScalarT> discLocalParams(numDParams);
-  vector<ScalarT> discParams(numDParams);
-  auto Psol_2d = discretized_params[0]->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
-  auto Psol_host = Kokkos::create_mirror_view(Psol_2d);
-  for (size_t i = 0; i < paramOwned.size(); i++) {
-    int gid = paramOwned[i];
-    discLocalParams[gid] = Psol_host(i,0);
-    //cout << gid << " " << Psol_2d(i,0) << endl;
-  }
-  for (int i = 0; i < numDParams; i++) {
-    ScalarT globalval = 0.0;
-    ScalarT localval = discLocalParams[i];
-    Teuchos::reduceAll(*Comm,Teuchos::REDUCE_SUM,1,&localval,&globalval);
-    //Comm->SumAll(&localval, &globalval, 1);
-    discParams[i] = globalval;
-    //cout << i << " " << globalval << "  " << localval << endl;
-    
-  }
-  
-  return discParams;
-}
-
-// ========================================================================================
 // return the discretized parameters as vector of vector_RCPs for use with ROL
 // ========================================================================================
 
@@ -86,8 +57,8 @@ Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > ParameterManager<Node>::g
   if (have_dynamic_discretized) {
     index = dynamic_timeindex;
   }
-  if (discretized_params.size() > index) {
-    cparams = discretized_params[index];
+  if (this->fillSlab(index)) {
+    cparams = param_slab;
   }
   return cparams;
 }
@@ -100,45 +71,15 @@ Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > ParameterManager<Node>::g
     index = dynamic_timeindex;
   }
   
-  if (discretized_params_over.size() > index) {
-    cparams = discretized_params_over[index];
+  if (this->fillSlab(index)) {
+    cparams = param_slab_over;
   }
   return cparams;
 }
 
 template<class Node>
-Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > ParameterManager<Node>::getDiscretizedParamsDot() {
-  Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > cparamsdot = Teuchos::rcp(new LA_MultiVector(param_owned_map,1));
-  cparamsdot->putScalar(0.0);
-  
-  int index = 0;
-  if (have_dynamic_discretized) {
-    index = dynamic_timeindex;
-  }
-  
-  if (index > 0 && discretized_params.size() > index+1) {
-    cparamsdot->update(1.0/dynamic_dt,*(discretized_params[index]),1.0);
-    cparamsdot->update(-1.0/dynamic_dt,*(discretized_params[index-1]),1.0);
-  }
-  return cparamsdot;
-}
-
-template<class Node>
 Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > ParameterManager<Node>::getDiscretizedParamsDotOver() {
-  Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > cparamsdot = Teuchos::rcp(new LA_MultiVector(param_overlapped_map,1));
-  
-  cparamsdot->putScalar(0.0);
-  
-  int index = 0;
-  if (have_dynamic_discretized) {
-    index = dynamic_timeindex;
-  }
-  
-  if (index > 0 && discretized_params_over.size() > index+1) {
-    cparamsdot->update(1.0/dynamic_dt,*(discretized_params_over[index]),1.0);
-    cparamsdot->update(-1.0/dynamic_dt,*(discretized_params_over[index-1]),1.0);
-  }
-  return cparamsdot;
+  return Teuchos::rcp(new LA_MultiVector(param_overlapped_map,1));
 }
 
 // ========================================================================================
@@ -159,7 +100,8 @@ MrHyDE_OptVector ParameterManager<Node>::getCurrentVector() {
   //}
   if (globalParamUnknowns > 0) {
     //if (have_dynamic_discretized) {
-      new_disc_params = discretized_params;
+      this->separateSlabs();
+      new_disc_params = control_params;
     //}
     //else {
     //  new_disc_params.push_back(Psol);
@@ -168,15 +110,6 @@ MrHyDE_OptVector ParameterManager<Node>::getCurrentVector() {
     
   MrHyDE_OptVector newvec(new_disc_params, new_active_params, 1.0, diagParamMass, paramRiesz, Comm->getRank());
   return newvec;
-}
-
-// ========================================================================================
-// return the discretized parameters as vector of vector_RCPs for use with ROL
-// ========================================================================================
-
-template<class Node>
-vector<Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > > ParameterManager<Node>::getDynamicDiscretizedParams() {
-  return discretized_params;
 }
 
 // ========================================================================================
@@ -339,11 +272,6 @@ vector<Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > > ParameterManager
     upper->putScalar(0.0); 
     upper_over->putScalar(0.0); // TMW: why is this hard-coded??? 
   
-    int numDiscParams = this->getNumParams(4);
-    vector<ScalarT> rLocalLo(numDiscParams);
-    vector<ScalarT> rLocalUp(numDiscParams);
-    vector<ScalarT> rlo(numDiscParams);
-    vector<ScalarT> rup(numDiscParams);
     for (size_t n = 0; n < num_discretized_params; n++) {
       for (size_t i = 0; i < paramNodesOS[n].size(); i++) {
         //int pnode = paramNodesOS[n][i];
@@ -359,6 +287,8 @@ vector<Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > > ParameterManager
     
     lower->doExport(*lower_over, *param_exporter, Tpetra::REPLACE);
     upper->doExport(*upper_over, *param_exporter, Tpetra::REPLACE);
+    lower = this->toControl(lower);
+    upper = this->toControl(upper);
 
     /*
     for (int i = 0; i < numDiscParams; i++) {

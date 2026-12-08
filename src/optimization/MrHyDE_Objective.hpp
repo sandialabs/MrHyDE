@@ -24,6 +24,7 @@
 #include <iostream>
 #include <fstream>
 #include <string>
+#include <functional>
 
 //#include <random> //for normal noise...not sure if this is necessary...
 
@@ -43,6 +44,8 @@ namespace ROL {
     Teuchos::RCP<Teuchos::Time> valuetimer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::Objective::value()");
     Teuchos::RCP<Teuchos::Time> gradienttimer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::Objective::gradient()");
     Teuchos::RCP<Teuchos::Time> hessvectimer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::Objective::hessVec()");
+    std::function<void(MrHyDE_OptVector &)> writeControl;
+    int writeFrequency = 0, numAccepted = 0;
     
   public:
     
@@ -55,6 +58,22 @@ namespace ROL {
     solver(solver_), postproc(postproc_), params(params_) {
       
     } //end constructor
+    
+    void setControlWriter(const int freq, std::function<void(MrHyDE_OptVector &)> writer) {
+      writeFrequency = freq;
+      writeControl = writer;
+    }
+    
+    using Objective<Real>::update;
+    
+    // Counts accepted steps: ROL's iteration count includes rejected steps and starts at 0 in line search.
+    void update(const Vector<Real> &x, UpdateType type, int iter = -1) override {
+      if (type == UpdateType::Accept && writeFrequency > 0 && ++numAccepted % writeFrequency == 0) {
+        MrHyDE_OptVector xk =
+        Teuchos::dyn_cast<MrHyDE_OptVector >(const_cast<Vector<Real> &>(x));
+        writeControl(xk);
+      }
+    }
     
     ////////////////////////////////////////////////////////////////////////////////
     ////////////////////////////////////////////////////////////////////////////////
@@ -97,14 +116,11 @@ namespace ROL {
       
     }
     
+    // Re-solve the state only if ROL's control differs from the one the stored trajectory used.
     bool checkNewParams(const Vector<Real> &Params) {
       MrHyDE_OptVector curr_params = params->getCurrentVector();
-      auto diff = curr_params.clone();
-      diff->zero();
-      diff->set(curr_params);
-      diff->axpy(-1.0,Params);
-      ScalarT dnorm = diff->norm();
-      ScalarT refnorm = curr_params.norm();
+      ScalarT dnorm = 0.0, refnorm = 0.0;
+      curr_params.diffNorms(Params, dnorm, refnorm);
       dnorm = dnorm/refnorm;
       ScalarT reltol = 1.0e-12;
       bool newparams = false;

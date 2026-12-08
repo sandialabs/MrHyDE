@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+
+import sys, random
+sys.path.append("../../scripts")
+sys.path.append("../../../scripts/data_processing")
+from mrhyde_test_support import *
+from parse_log import Results, rol_rows, timer_calls, trust_region_rows
+
+its = mrhyde_test_support(''' Exact-curl block-triangular state solves, upper triangle and
+'triangle: full' block LU, must give the direct solver's gradient and trust-region step; adjoint
+sweeps rely on 'split residual scaling'. ''')
+its.opts.verbose = True
+
+#TESTING active
+#TESTING -n 4
+#TESTING -k maxwell,optimization,blocktri,exact-curl,adjoint
+
+res = Results()
+status = 0
+
+# Random control per time slab: a constant one lies in the misfit's kernel and skips the adjoint.
+NSP, NSLABS, SEED = 224, 8, 11
+rng = random.Random(SEED)
+for s in range(NSLABS):
+  with open('v.field.%d.mm' % s, 'w') as f:
+    f.write('%%%%MatrixMarket matrix array real general\n%d 1\n' % NSP)
+    for _ in range(NSP):
+      f.write('%.17e\n' % (1.0e-3 * rng.gauss(0.0, 1.0)))
+
+DECKS = ['direct', 'exactcurl', 'lu']
+logs = {}
+for name in DECKS:
+  log = 'mrhyde_%s.log' % name
+  status += its.call('mpiexec -n 4 ../../mrhyde input_%s.yaml >& %s' % (name, log))
+  its.clean_log(log)   # advisory IOSS filter; its sed call returns nonzero on BSD
+  logs[name] = open(log, errors='replace').read()
+
+lines = dict((n, logs[n].splitlines()) for n in DECKS)
+step1 = dict((n, (trust_region_rows(lines[n]) or [{}])[0]) for n in DECKS)
+gnorm0 = dict((n, (rol_rows(lines[n]) or [(None, None)])[0][1]) for n in DECKS)
+for name in DECKS:
+  err = extract_scalar(logs[name], '[GRAD-CHECK] best rel_err =')
+  res.add(err is not None and err < 1.0e-3, '%s [GRAD-CHECK] best rel_err < 1e-3' % name,
+          'tag not found' if err is None else 'value=%.3e' % err)
+  res.add(step1[name].get('flagCG') == 0, '%s CG converged (flag 0)' % name,
+          'CG %s flag %s' % (step1[name].get('iterCG'), step1[name].get('flagCG')))
+
+# The preconditioner changes the state solves, not H, so the CG count stays within a few.
+for name, label in [('exactcurl', 'exact-curl'), ('lu', 'block LU')]:
+  cg, cg0 = step1[name].get('iterCG'), step1['direct'].get('iterCG')
+  res.add(None not in (cg, cg0) and abs(cg - cg0) <= 3, '|CG %s - CG direct| <= 3' % label,
+          '%s vs %s' % (cg, cg0))
+  g, g0 = gnorm0[name], gnorm0['direct']
+  if None in (g, g0) or g0 == 0.0:
+    res.add(False, '%s gradient norm matches direct to 1e-5' % label,
+            'could not read the iteration-0 gradient norm from both logs')
+  else:
+    rel = abs(g - g0) / g0
+    res.add(rel < 1.0e-5, '%s gradient norm matches direct to 1e-5' % label,
+            '%.7e vs %.7e (rel %.2e)' % (g, g0, rel))
+
+# Inner solves are CG and the Riesz map is factored, so ICGS calls = outer solves + outer iterations.
+ortho = timer_calls(lines['lu'], 'Belos: ICGS[2]: Orthogonalization')
+solves = timer_calls(lines['lu'], 'MrHyDE::LinearAlgebraInterface::linearSolver*()')
+if not ortho or not solves:
+  res.add(False, 'outer GMRES iterations per solve < 1.5',
+          'could not read the outer GMRES and solve counts from mrhyde_lu.log')
+else:
+  outer = float(ortho - solves) / solves
+  # The upper triangle alone needs 2 per solve.
+  res.add(outer < 1.5, 'outer GMRES iterations per solve < 1.5: %.2f over %d solves' % (outer, solves))
+
+bad = res.write()
+if its.opts.clean and not (status or bad):
+  its.call('rm -f mrhyde_direct.log mrhyde_exactcurl.log mrhyde_lu.log v.field.*.mm')
+sys.exit(status + bad)
