@@ -14,6 +14,7 @@ using namespace MrHyDE;
 #include "postprocessManager_derived_quantities.hpp"
 #include "postprocessManager_error_estimation.hpp"
 #include "postprocessManager_exodus.hpp"
+#include "postprocessManager_frequency.hpp"
 #include "postprocessManager_flux_response.hpp"
 #include "postprocessManager_integrated_quantities.hpp"
 #include "postprocessManager_objective_gradient.hpp"

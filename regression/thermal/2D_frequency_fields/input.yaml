@@ -1,0 +1,53 @@
+%YAML 1.1
+---
+ANONYMOUS:
+  verbosity: 0
+  Mesh:
+    dimension: 2
+    element type: quad
+    NX: 4
+    NY: 2
+    xmin: 0.0
+    xmax: 1.0
+    ymin: 0.0
+    ymax: 1.0
+  Physics:
+    modules: thermal
+    Dirichlet conditions:
+      static data: false
+      T:
+        all boundaries: 'x+t'
+    Initial conditions:
+      T: 'x'
+  Discretization:
+    order:
+      T: 1
+    quadrature: 2
+    side quadrature: 2
+  Functions:
+    thermal source: '1.0'
+  Solver:
+    solver: transient
+    transient Butcher tableau: 'BWE'
+    transient BDF order: 1
+    final time: 1.0
+    number of steps: 8
+  Analysis:
+    analysis type: forward
+  Postprocess:
+    write solution: false
+    write frequency: 5
+    exodus write frequency: 7
+    Frequency domain:
+      save: true
+      mode: quadrature
+      output file: results/FD
+      blocks: [ALL]
+      sidesets: [left]
+      frequency list: [0.0, 1.0]
+      phase sweep:
+        save: true
+        nphase: 4
+        min_phase: 0.0
+        max_phase: 270.0
+...

@@ -109,6 +109,10 @@ void PostprocessManager<Node>::record(vector<vector_RCP> &current_soln, const Sc
         write_exodus_this_step = true;
     }
     
+    // The initial state has no elapsed interval. Use the accepted step's actual dt.
+    if (!is_incremental && stepnum > 0 && !frequency_regions.empty()) {
+        this->accumulateFrequencyFields(current_soln, current_time, deltat);
+    }
     if (!is_incremental && nf2ff.save &&
         this->useCurrentTimeForDFT(nf2ff_ports, current_time)) {
         this->accumulateNF2FF(current_soln, current_time, deltat);
@@ -186,29 +190,7 @@ void PostprocessManager<Node>::accumulateNF2FF(vector<vector_RCP> &current_soln,
   const bool use_automatic_incident =
     scattering_mode && nf2ff.automatic_planewave_index >= 0;
 
-  typedef typename Node::execution_space LA_exec;
-  typedef typename Node::device_type LA_device;
-
-  bool data_avail = true;
-  if (!Kokkos::SpaceAccessibility<LA_exec, AssemblyDevice::memory_space>::accessible) {
-    data_avail = false;
-  }
-
-  vector<Kokkos::View<ScalarT *, AssemblyDevice> > sol_kv;
-  for (size_t set = 0; set < current_soln.size(); ++set) {
-    auto vec_kv = current_soln[set]->template getLocalView<LA_device>(
-      Tpetra::Access::ReadWrite);
-    auto vec_slice = Kokkos::subview(vec_kv, Kokkos::ALL(), 0);
-    if (data_avail) {
-      sol_kv.push_back(vec_slice);
-    }
-    else {
-      auto vec_dev = Kokkos::create_mirror(
-        AssemblyDevice::memory_space(), vec_slice);
-      Kokkos::deep_copy(vec_dev, vec_slice);
-      sol_kv.push_back(vec_dev);
-    }
-  }
+  auto sol_kv = this->getDFTSolutionViews(current_soln);
 
   auto firstValue = [](auto & value) {
     auto data = value.getData();
@@ -558,30 +540,7 @@ void PostprocessManager<Node>::accumulateLumpedPortParameters(
     return;
   }
 
-  typedef typename Node::execution_space LA_exec;
-  typedef typename Node::device_type LA_device;
-
-  bool data_avail = true;
-  if (!Kokkos::SpaceAccessibility<LA_exec,
-      AssemblyDevice::memory_space>::accessible) {
-    data_avail = false;
-  }
-
-  vector<Kokkos::View<ScalarT *, AssemblyDevice> > sol_kv;
-  for (size_t set = 0; set < current_soln.size(); ++set) {
-    auto vec_kv = current_soln[set]->template getLocalView<LA_device>(
-      Tpetra::Access::ReadWrite);
-    auto vec_slice = Kokkos::subview(vec_kv, Kokkos::ALL(), 0);
-    if (data_avail) {
-      sol_kv.push_back(vec_slice);
-    }
-    else {
-      auto vec_dev = Kokkos::create_mirror(
-        AssemblyDevice::memory_space(), vec_slice);
-      Kokkos::deep_copy(vec_dev, vec_slice);
-      sol_kv.push_back(vec_dev);
-    }
-  }
+  auto sol_kv = this->getDFTSolutionViews(current_soln);
 
   auto firstValue = [](auto & value) {
     auto data = value.getData();
@@ -3216,6 +3175,9 @@ void PostprocessManager<Node>::report()
         }
     }
 
+    if (!frequency_regions.empty() && field_sample_time > 0.0) {
+        this->writeFrequencyFields();
+    }
     if (nf2ff.save) {
         this->writeNF2FF();
     }
@@ -3457,6 +3419,14 @@ Teuchos::Array<ScalarT> PostprocessManager<Node>::collectResponses()
 
 template <class Node>
 void PostprocessManager<Node>::resetSolutions() {
+    if (!is_incremental && field_sample_time > 0.0) {
+        for (auto & region : frequency_regions) {
+            for (auto & group : region.groups) {
+                Kokkos::deep_copy(group.dft, Kokkos::complex<ScalarT>(0, 0));
+            }
+        }
+        field_sample_time = 0.0;
+    }
     for (size_t set = 0; set < soln.size(); ++set) {
         soln[set]->reset();
     }

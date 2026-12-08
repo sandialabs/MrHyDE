@@ -10,6 +10,7 @@
 #define MRHYDE_POSTPROCESS_MANAGER_H
 
 #include "trilinos.hpp"
+#include "Kokkos_Complex.hpp"
 #include "preferences.hpp"
 #include "meshInterface.hpp"
 #include "physicsInterface.hpp"
@@ -888,6 +889,37 @@ public:
   vector<LumpedPortParameterVolumeGroup> lumped_port_parameter_volume_groups;
 
 private:
+
+  struct FrequencyField {
+    string label, name, suffix;
+  };
+
+  struct FrequencyGroup {
+    size_t index, num_ip;
+    Kokkos::View<Kokkos::complex<ScalarT> ***, Kokkos::LayoutRight, AssemblyDevice> dft;
+  };
+
+  struct FrequencyRegion {
+    size_t block;
+    string side, name;
+    vector<FrequencyField> fields;
+    vector<FrequencyGroup> groups;
+    vector<int> counts, offsets;
+    vector<vector<double>> coordinates;  // [dimension][point] on the writer rank
+    int num_points = 0;
+  };
+
+  vector<FrequencyRegion> frequency_regions;
+  vector<double> field_frequencies, field_phases;
+  string frequency_output;
+  double field_sample_time = 0.0;
+  Kokkos::View<Kokkos::complex<ScalarT> *, AssemblyDevice> field_dft_weights;
+
+  void setupFrequencyFields();
+  void accumulateFrequencyFields(vector<vector_RCP> & current_soln,
+                                 const ScalarT & time, const ScalarT & dt);
+  void writeFrequencyFields();
+  vector<View_Sc1> getDFTSolutionViews(vector<vector_RCP> & current_soln);
 
   /**
    * @brief Returns true when the current sample belongs in the active DFT window.

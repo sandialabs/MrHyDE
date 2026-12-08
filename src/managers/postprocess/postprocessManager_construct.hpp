@@ -629,6 +629,8 @@ void PostprocessManager<Node>::completeSetup() {
   debugger->print("**** Starting PostprocessManager::completeSetup()");
   // Meeds to happen here because ip are not defined when constructor is called
   
+  this->setupFrequencyFields();
+
   if (nf2ff.save) {
     nf2ff_surface_groups.clear();
 
