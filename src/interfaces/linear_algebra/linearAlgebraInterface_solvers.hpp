@@ -89,7 +89,11 @@ void LinearAlgebraInterface<Node>::linearSolver(Teuchos::RCP<LinearSolverContext
         cntxt->belos_solver_mgr = solver;
       }
     }
+    cntxt->inner_krylov_log->beginSolve();
     this->runBelosSolveAndHandleStatus(solver, cntxt);
+    if (verbosity > 0 && comm->getRank() == 0) {
+      cntxt->inner_krylov_log->printSolve(std::cout, solver->getNumIters());
+    }
     this->maybeReportConditionEstimate(solver, cntxt);
   }
   

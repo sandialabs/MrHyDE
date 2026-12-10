@@ -26,6 +26,13 @@ TR_KEYS = ("iter", "value", "gnorm", "snorm", "delta", "nfval", "ngrad", "tr_fla
 TR_ROW = re.compile(r"^\s*(\d+)" + (r"\s+(%s)" % FLOAT) * 4 + r"\s+(\d+)" * 5 + r"\s*$")
 ROL_ROW = re.compile(r"^\s*(\d+)\s+(%s)\s+(%s)" % (FLOAT, FLOAT))
 STEP_RTOL = 1.0e-6   # ROL prints seven significant digits
+# "[InnerKrylov] forward sweep 1, solve 17: outer 2 | B 2 solves, 19.50 its/solve, max 20 | ..."
+INNER_SOLVE = re.compile(r"^\[InnerKrylov\] (forward|adjoint) sweep (\d+), solve (\d+): outer (\d+)(.*)$")
+INNER_SPLIT = re.compile(r"^(\S+) (\d+) solves(?:, ([0-9.]+) its/solve, max (\d+))?(?:, (\d+) unconverged)?$")
+INNER_SWEEP = re.compile(r"^\[InnerKrylov\] (forward|adjoint) sweep (\d+): (\d+) solves$")
+INNER_ROW = re.compile(r"^\s+(\S+)\s+(\d+)\s+([0-9.]+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$")
+INNER_KEYS = ("solves", "its", "max", "unconverged", "cap")   # its: mean iterations per inner solve
+INNER_HISTORY = re.compile(r"\[InnerKrylov\] (forward|adjoint) sweep (\d+), solve (\d+), split (\S+), inner solve (\d+)$")
 
 ITER_TOL_FLOOR = 2
 ITER_TOL_FRAC = 0.15
@@ -114,6 +121,45 @@ def solve_iterations(lines, limit):
         if m and int(m.group(2)) == limit:
             out.append(int(m.group(1)))
     return out
+
+
+def inner_krylov(lines):
+    """Per-solve [InnerKrylov] lines (verbosity >= 1): sweep, solve, outer, and per split INNER_KEYS except cap."""
+    out = []
+    for m in map(INNER_SOLVE.match, lines):
+        if not m:
+            continue
+        splits = {}
+        for s in map(INNER_SPLIT.match, m.group(5).split(" | ")[1:]):
+            if s:
+                splits[s.group(1)] = dict(zip(INNER_KEYS, [int(s.group(2)), float(s.group(3) or 0.0),
+                                                           int(s.group(4) or 0), int(s.group(5) or 0)]))
+        out.append({"sweep": (m.group(1), int(m.group(2))), "solve": int(m.group(3)),
+                    "outer": int(m.group(4)), "splits": splits})
+    return out
+
+
+def inner_krylov_sweeps(lines):
+    """Per-sweep [InnerKrylov] tables (verbosity >= 1): sweep, outer solves, and per split INNER_KEYS."""
+    out = []
+    for i, line in enumerate(lines):
+        m = INNER_SWEEP.match(line)
+        if not m:
+            continue
+        splits = {}
+        j = i + 2   # skip the column header
+        while j < len(lines) and INNER_ROW.match(lines[j]):
+            g = INNER_ROW.match(lines[j]).groups()
+            splits[g[0]] = dict(zip(INNER_KEYS, [int(g[1]), float(g[2])] + [int(v) for v in g[3:]]))
+            j += 1
+        out.append({"sweep": (m.group(1), int(m.group(2))), "solves": int(m.group(3)), "splits": splits})
+    return out
+
+
+def inner_krylov_history(lines):
+    """Headers of an 'inner krylov history file': sweep, solve, split, and inner solve number."""
+    return [{"sweep": (m.group(1), int(m.group(2))), "solve": int(m.group(3)), "split": m.group(4),
+             "inner": int(m.group(5))} for m in map(INNER_HISTORY.search, lines) if m]
 
 
 def trust_region_rows(lines):

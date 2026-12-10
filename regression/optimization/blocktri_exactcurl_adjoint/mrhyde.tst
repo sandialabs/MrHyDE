@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 
-import sys, random
+import os, sys, random
 sys.path.append("../../scripts")
 sys.path.append("../../../scripts/data_processing")
 from mrhyde_test_support import *
-from parse_log import Results, rol_rows, timer_calls, trust_region_rows
+from parse_log import Results, inner_krylov_history, rol_rows, timer_calls, trust_region_rows
 
 its = mrhyde_test_support(''' Exact-curl block-triangular state solves, upper triangle and
 'triangle: full' block LU, must give the direct solver's gradient and trust-region step; adjoint
@@ -70,7 +70,24 @@ else:
   # The upper triangle alone needs 2 per solve.
   res.add(outer < 1.5, 'outer GMRES iterations per solve < 1.5: %.2f over %d solves' % (outer, solves))
 
+# The preconditioner is rebuilt every sweep; the history file must keep every inner solve of every sweep.
+hist_lines = open('inner_lu.log', errors='replace').read().splitlines() if os.path.exists('inner_lu.log') else []
+hist = inner_krylov_history(hist_lines)
+for k, name in [(0, 'B'), (1, 'E')]:
+  calls = timer_calls(lines['lu'], 'BlockTri split %d (%s) inner: PseudoBlockCGSolMgr total solve time' % (k, name))
+  got = sum(1 for h in hist if h['split'] == name)
+  res.add(calls is not None and got == calls, 'history has every %s inner solve' % name,
+          '%d headers, %s Belos solves' % (got, calls))
+blocks = sum(1 for l in hist_lines if 'Belos Iterative Solver' in l)
+res.add(hist and blocks == len(hist), 'one Belos history per header', '%d histories, %d headers' % (blocks, len(hist)))
+sweeps = set(h['sweep'] for h in hist)
+fwd = sorted(n for kind, n in sweeps if kind == 'forward')
+adj = sorted(n for kind, n in sweeps if kind == 'adjoint')
+contiguous = lambda x: x == list(range(1, len(x) + 1))
+res.add(len(fwd) > 1 and len(adj) > 0 and contiguous(fwd) and contiguous(adj),
+        'history keeps all sweeps', '%d forward, %d adjoint sweeps' % (len(fwd), len(adj)))
+
 bad = res.write()
 if its.opts.clean and not (status or bad):
-  its.call('rm -f mrhyde_direct.log mrhyde_exactcurl.log mrhyde_lu.log v.field.*.mm')
+  its.call('rm -f mrhyde_direct.log mrhyde_exactcurl.log mrhyde_lu.log inner_lu.log v.field.*.mm')
 sys.exit(status + bad)
