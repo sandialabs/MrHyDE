@@ -12,6 +12,7 @@
 #include "trilinos.hpp"
 #include "preferences.hpp"
 #include "block_prec/ParamUtils.hpp"
+#include "block_prec/InnerKrylov.hpp"
 #include "block_prec/InverseLibraryOps.hpp"
 
 // Belos
@@ -330,6 +331,8 @@ public:
   // Index 0 forward, 1 adjoint; filled only with 'reuse Jacobian across sweeps'.
   int sweep_kind = 0;
   KeptSweep kept[2];
+  // Not cleared by reset(), so sweep numbers and history files last the whole run.
+  Teuchos::RCP<block_prec::InnerKrylovLog> inner_krylov_log = Teuchos::rcp(new block_prec::InnerKrylovLog());
   Teuchos::RCP<MueLu::TpetraOperator<ScalarT, LO, GO, Node> > prec;      // monolithic AMG
   Teuchos::RCP<Ifpack2::Preconditioner<ScalarT, LO, GO, Node> > prec_dd; // domain decomposition
   Teuchos::RCP<Tpetra::Operator<ScalarT,LO,GO,Node> > prec_block;        // block diagonal/triangular

@@ -11,6 +11,7 @@
 #define MRHYDE_BLOCK_PREC_SPLIT_INVERSE_HPP
 
 #include "block_prec/BlockAssembly.hpp"
+#include "block_prec/InnerKrylov.hpp"
 #include "block_prec/MaxwellInverse.hpp"
 #include "block_prec/ParamUtils.hpp"
 #include "block_prec/TekoAdapter.hpp"
@@ -19,6 +20,7 @@
 #include <BelosLinearProblem.hpp>
 #include <BelosTpetraOperator.hpp>
 #include <Ifpack2_Factory.hpp>
+#include <Thyra_DefaultInverseLinearOp.hpp>
 
 namespace MrHyDE {
 namespace block_prec {
@@ -106,6 +108,10 @@ maybeWrapInInnerKrylov(const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
     ? blockList.get<int>("inner krylov max iters") : 5;
   const double innerTol = blockList.isParameter("inner krylov tol")
     ? blockList.get<double>("inner krylov tol") : 1.0e-2;
+  const Teuchos::RCP<Teuchos::FancyOStream> history = blockList.isParameter("inner krylov history file")
+    ? cntxt->inner_krylov_log->history(blockList.get<std::string>("inner krylov history file"),
+                                       *blockMat->getComm())
+    : Teuchos::null;
   Teuchos::ParameterList belosList;
   belosList.set("Solver Type", innerSolver);
   Teuchos::ParameterList & solverList =
@@ -113,8 +119,9 @@ maybeWrapInInnerKrylov(const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
   solverList.set("Maximum Iterations", innerMaxIters);
   solverList.set("Num Blocks", innerMaxIters);
   solverList.set("Convergence Tolerance", innerTol);
-  solverList.set("Verbosity", static_cast<int>(Belos::Errors));
-  solverList.set("Output Frequency", 0);
+  solverList.set("Verbosity", history.is_null() ? static_cast<int>(Belos::Errors)
+    : Belos::Errors + Belos::Warnings + Belos::StatusTestDetails);
+  solverList.set("Output Frequency", history.is_null() ? 0 : 1);
   solverList.set("Output Style", static_cast<int>(Belos::Brief));
   solverList.set("Implicit Residual Scaling", std::string("Norm of Initial Residual"));
   // Per-split timers; under the default 'Belos' label they merge with the outer solver's.
@@ -124,8 +131,17 @@ maybeWrapInInnerKrylov(const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
               << innerSolver << "' (max iters=" << innerMaxIters
               << ", tol=" << innerTol << ")" << std::endl;
   }
-  return cntxt->inverseLibrary(verbosity, blockMat->getComm()->getRank()).build(
+  const Teko::LinearOp inverse = cntxt->inverseLibrary(verbosity, blockMat->getComm()->getRank()).build(
     "Belos", belosList, label + " inner", blockMat, innerPrec);
+  cntxt->inner_krylov_log->registerSplit(split, cntxt->split(split).name, innerMaxIters);
+  Teuchos::RCP<const Thyra::LinearOpWithSolveBase<ScalarT> > lows =
+    Teuchos::rcp_dynamic_cast<const Thyra::DefaultInverseLinearOp<ScalarT> >(inverse, true)->getLows();
+  if (!history.is_null()) {
+    // Thyra hands Belos this stream only at VERB_LOW or above, and only on the first solve after a build.
+    lows->setOStream(history);
+    lows->setVerbLevel(Teuchos::VERB_LOW);
+  }
+  return Teuchos::rcp(new InnerKrylovOp(lows, cntxt->inner_krylov_log, split, history));
 }
 
 template<class Node, class GenericFn>

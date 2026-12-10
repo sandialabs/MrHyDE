@@ -160,6 +160,18 @@ void LinearAlgebraInterface<Node>::startSweep(const bool adjoint) {
   this->resetAllJacobian();
   for (size_t set=0; set<context.size(); ++set) {
     context[set]->setSweepKind(adjoint);
+    context[set]->inner_krylov_log->beginSweep(adjoint);
+  }
+}
+
+// ========================================================================================
+// ========================================================================================
+
+template<class Node>
+void LinearAlgebraInterface<Node>::endSweep() {
+  if (verbosity <= 9 || comm->getRank() != 0) return;
+  for (size_t set=0; set<context.size(); ++set) {
+    context[set]->inner_krylov_log->printSweep(std::cout);
   }
 }
 

@@ -212,6 +212,7 @@ inline const std::vector<std::string> & mrhydeOwnedKeys() {
     "hgrad basis name", "hcurl basis name",
     "hgrad basis order", "hcurl basis order", "periodic edge nullspace",
     "inner krylov solver", "inner krylov max iters", "inner krylov tol",
+    "inner krylov history file",
     "approximation type", "mass scale",
     "triangle", "damping",
     "diag use lumped diagonal", "diag use lumped pivot diagonal", "diag use absolute pivot diagonal",

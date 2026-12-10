@@ -216,6 +216,8 @@ public:
   
   void startSweep(const bool adjoint);
   
+  void endSweep();
+
   /**
    * @brief Reset Jacobian-related data for all physics sets.
    */
