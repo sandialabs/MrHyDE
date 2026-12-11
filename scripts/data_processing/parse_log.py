@@ -18,6 +18,21 @@ VALUE = re.compile(r"([0-9.eE+-]+) \(")
 UNCONVERGED = "WARNING: Belos linear solve did not converge"
 TIME_STEP = "Beginning Time Step"
 ERROR_NORM = re.compile(r"L2 norm of the error for (\S+) = (\S+)\s+\(time = (\S+)\)")
+CALLS = re.compile(r"[0-9.eE+-]+ \(([0-9.eE+]+)\)")
+# Belos's final summary: "Number of Iterations = 24 < 500" ("==" at the limit).
+SOLVE_ITERS = re.compile(r"Number of Iterations = (\d+) [<=>]+ (\d+)")
+FLOAT = r"[-+]?\d\.\d+e[-+]\d+"
+TR_KEYS = ("iter", "value", "gnorm", "snorm", "delta", "nfval", "ngrad", "tr_flag", "iterCG", "flagCG")
+TR_ROW = re.compile(r"^\s*(\d+)" + (r"\s+(%s)" % FLOAT) * 4 + r"\s+(\d+)" * 5 + r"\s*$")
+ROL_ROW = re.compile(r"^\s*(\d+)\s+(%s)\s+(%s)" % (FLOAT, FLOAT))
+STEP_RTOL = 1.0e-6   # ROL prints seven significant digits
+# "[InnerKrylov] forward sweep 1, solve 17: outer 2 | B 2 solves, 19.50 its/solve, max 20 | ..."
+INNER_SOLVE = re.compile(r"^\[InnerKrylov\] (forward|adjoint) sweep (\d+), solve (\d+): outer (\d+)(.*)$")
+INNER_SPLIT = re.compile(r"^(\S+) (\d+) solves(?:, ([0-9.]+) its/solve, max (\d+))?(?:, (\d+) unconverged)?$")
+INNER_SWEEP = re.compile(r"^\[InnerKrylov\] (forward|adjoint) sweep (\d+): (\d+) solves$")
+INNER_ROW = re.compile(r"^\s+(\S+)\s+(\d+)\s+([0-9.]+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$")
+INNER_KEYS = ("solves", "its", "max", "unconverged", "cap")   # its: mean iterations per inner solve
+INNER_HISTORY = re.compile(r"\[InnerKrylov\] (forward|adjoint) sweep (\d+), solve (\d+), split (\S+), inner solve (\d+)$")
 
 ITER_TOL_FLOOR = 2
 ITER_TOL_FRAC = 0.15
@@ -86,6 +101,87 @@ def error_norms(lines):
         if m:
             out.setdefault(m.group(1), []).append((float(m.group(3)), float(m.group(2))))
     return out
+
+
+def timer_calls(lines, label):
+    """Calls to the TimeMonitor timer 'label' (first column), or None."""
+    for line in lines:
+        parts = re.split(r"\s{2,}", line.rstrip(), maxsplit=1)
+        if len(parts) == 2 and parts[0] == label:
+            c = CALLS.findall(parts[1])
+            return int(float(c[0])) if c else None
+    return None
+
+
+def solve_iterations(lines, limit):
+    """Iterations of every Belos solve whose final summary (verbosity 8 bit) shows the limit 'limit'."""
+    out = []
+    for line in lines:
+        m = SOLVE_ITERS.search(line)
+        if m and int(m.group(2)) == limit:
+            out.append(int(m.group(1)))
+    return out
+
+
+def inner_krylov(lines):
+    """Per-solve [InnerKrylov] lines (verbosity >= 1): sweep, solve, outer, and per split INNER_KEYS except cap."""
+    out = []
+    for m in map(INNER_SOLVE.match, lines):
+        if not m:
+            continue
+        splits = {}
+        for s in map(INNER_SPLIT.match, m.group(5).split(" | ")[1:]):
+            if s:
+                splits[s.group(1)] = dict(zip(INNER_KEYS, [int(s.group(2)), float(s.group(3) or 0.0),
+                                                           int(s.group(4) or 0), int(s.group(5) or 0)]))
+        out.append({"sweep": (m.group(1), int(m.group(2))), "solve": int(m.group(3)),
+                    "outer": int(m.group(4)), "splits": splits})
+    return out
+
+
+def inner_krylov_sweeps(lines):
+    """Per-sweep [InnerKrylov] tables (verbosity >= 1): sweep, outer solves, and per split INNER_KEYS."""
+    out = []
+    for i, line in enumerate(lines):
+        m = INNER_SWEEP.match(line)
+        if not m:
+            continue
+        splits = {}
+        j = i + 2   # skip the column header
+        while j < len(lines) and INNER_ROW.match(lines[j]):
+            g = INNER_ROW.match(lines[j]).groups()
+            splits[g[0]] = dict(zip(INNER_KEYS, [int(g[1]), float(g[2])] + [int(v) for v in g[3:]]))
+            j += 1
+        out.append({"sweep": (m.group(1), int(m.group(2))), "solves": int(m.group(3)), "splits": splits})
+    return out
+
+
+def inner_krylov_history(lines):
+    """Headers of an 'inner krylov history file': sweep, solve, split, and inner solve number."""
+    return [{"sweep": (m.group(1), int(m.group(2))), "solve": int(m.group(3)), "split": m.group(4),
+             "inner": int(m.group(5))} for m in map(INNER_HISTORY.search, lines) if m]
+
+
+def trust_region_rows(lines):
+    """ROL trust-region table rows after iteration 0, as dicts keyed by TR_KEYS."""
+    rows = []
+    for line in lines:
+        m = TR_ROW.match(line)
+        if m:
+            g = m.groups()
+            rows.append(dict(zip(TR_KEYS, [int(g[0])] + [float(v) for v in g[1:5]] + [int(v) for v in g[5:]])))
+    return rows
+
+
+def rol_rows(lines):
+    """(value, gnorm) of every ROL iteration row, iteration 0 included."""
+    return [(float(m.group(2)), float(m.group(3))) for m in map(ROL_ROW.match, lines) if m]
+
+
+def step_difference(ref, row):
+    """Largest relative difference in value, gnorm and snorm of two trust_region_rows rows."""
+    return max(abs(ref[k] - row[k]) / abs(ref[k]) if ref[k] != 0.0 else abs(row[k])
+               for k in ("value", "gnorm", "snorm"))
 
 
 def stats(log):

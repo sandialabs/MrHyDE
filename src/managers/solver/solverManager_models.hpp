@@ -82,6 +82,7 @@ void SolverManager<Node>::forwardModel(ScalarT & objective) {
   else {
     // print out an error message
   }
+  linalg->endSweep();
     
   if (postproc->write_optimization_solution) {
     postproc->writeOptimizationSolution(numEvaluations);
@@ -142,6 +143,7 @@ void SolverManager<Node>::adjointModel(MrHyDE_OptVector & gradient) {
     else {
       // print out an error message
     }
+    linalg->endSweep();
     
     is_adjoint = false;
   }
@@ -199,6 +201,7 @@ void SolverManager<Node>::incrementalForwardModel(MrHyDE_OptVector & v) {
     MrHyDE_OptVector dummy_gradient;
     this->transientSolver(w, dummy_gradient, initial_time, final_time);
   }
+  linalg->endSweep();
 
   debugger->print("**** Finished SolverManager::incrementalForwardModel");
 
@@ -262,6 +265,7 @@ void SolverManager<Node>::incrementalAdjointModel(MrHyDE_OptVector & hessvec) {
     else if (solver_type == "transient") {
       this->transientSolver(p, hessvec, initial_time, final_time);
     }
+    linalg->endSweep();
 
     is_adjoint = false;
   }

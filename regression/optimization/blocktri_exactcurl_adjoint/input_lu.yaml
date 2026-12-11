@@ -1,0 +1,49 @@
+%YAML 1.1
+---
+# Exact-curl block LU ('triangle: full') with inner CG on both splits.
+ANONYMOUS:
+  print timers: true
+  Mesh input file: input_direct.yaml
+  Physics input file: input_direct.yaml
+  Discretization input file: input_direct.yaml
+  Parameters input file: input_direct.yaml
+  Functions input file: input_direct.yaml
+  Solver input file: input_direct.yaml
+  Analysis input file: input_direct.yaml
+  Postprocess input file: input_direct.yaml
+  Solver:
+    use direct solver: false
+    reuse Jacobian across sweeps: false
+    max linear iters: 500
+    right preconditioner: true
+    Belos implicit residual scaling: Norm of Initial Residual
+    Belos solver: 'Block GMRES'
+    Flexible Gmres: true
+    preconditioner type: block triangular
+    Block Triangular Settings:
+      variable groups:
+        B: 'B'
+        E: 'E'
+      schur target: E
+      approximation type: exact-curl
+      triangle: full
+      B:
+        preconditioner: AMG
+        inner krylov solver: 'Pseudo Block CG'
+        inner krylov max iters: 100
+        inner krylov tol: 1.0e-14
+        inner krylov history file: inner_lu.log
+        AMG Settings:
+          xml param file: ../xml/pivot_jacobi.xml
+      E:
+        preconditioner: RefMaxwell
+        inner krylov solver: 'Pseudo Block CG'
+        inner krylov max iters: 300
+        inner krylov tol: 1.0e-13
+        inner krylov history file: inner_lu.log
+        hgrad basis name: phi_aux
+        hcurl basis name: E
+        RefMaxwell Settings:
+          xml param file: ../xml/refmaxwell_emin.xml
+          'filter SM': true
+...
