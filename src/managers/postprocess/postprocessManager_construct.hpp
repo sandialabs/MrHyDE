@@ -112,7 +112,276 @@ void PostprocessManager<Node>::setup() {
   
   numNodesPerElem = settings->sublist("Mesh").get<int>("numNodesPerElem", 4); // actually set by mesh interface
   dimension = physics->dimension;
-  
+
+  auto importLumpedPorts = [&](vector<NF2FFPort> & ports,
+                               const int nfrequency) {
+    ports.clear();
+
+    if (!settings->sublist("Physics").isSublist("Lumped ports")) {
+      return;
+    }
+
+    Teuchos::ParameterList & port_list =
+      settings->sublist("Physics").sublist("Lumped ports");
+    Teuchos::ParameterList::ConstIterator port_itr = port_list.begin();
+    while (port_itr != port_list.end()) {
+      const string port_name = port_itr->first;
+      TEUCHOS_TEST_FOR_EXCEPTION(!port_list.isSublist(port_name),
+                                 std::runtime_error,
+                                 "Each Physics: Lumped ports entry must be a sublist.");
+
+      Teuchos::ParameterList & port_settings = port_list.sublist(port_name);
+      NF2FFPort port;
+      port.name = port_name;
+      TEUCHOS_TEST_FOR_EXCEPTION(port_settings.isParameter("block"),
+                                 std::runtime_error,
+                                 "Lumped port '" << port.name
+                                 << "' uses its name as the mesh block and does not accept block.");
+      port.block_name = port_name;
+      port.polarization_x =
+        port_settings.get<ScalarT>("polarization x", 0.0);
+      port.polarization_y =
+        port_settings.get<ScalarT>("polarization y", 0.0);
+      port.polarization_z =
+        port_settings.get<ScalarT>("polarization z", 0.0);
+      port.impedance = port_settings.get<ScalarT>("impedance", 50.0);
+      port.amplitude = port_settings.get<ScalarT>("amplitude", 1.0);
+      port.volume = port_settings.get<ScalarT>("volume", 0.0);
+      port.height = port_settings.get<ScalarT>("height", 0.0);
+      port.area = port_settings.get<ScalarT>("area", 0.0);
+      port.conductivity =
+        port_settings.get<ScalarT>("conductivity", 0.0);
+      port.tau = port_settings.get<ScalarT>("tau", 0.0);
+      port.offset = port_settings.get<ScalarT>("time offset", 0.0);
+      port.carrier_frequency =
+        port_settings.get<ScalarT>("carrier frequency", 0.0);
+      port.source_type =
+        port_settings.get<string>("type", "gaussian derivative");
+      port.source_dft.assign(nfrequency, std::complex<ScalarT>(0.0, 0.0));
+
+      TEUCHOS_TEST_FOR_EXCEPTION(port.block_name.empty() ||
+                                 port.volume <= 0.0 ||
+                                 port.height <= 0.0 ||
+                                 port.area <= 0.0 ||
+                                 port.tau <= 0.0 ||
+                                 port.impedance <= 0.0,
+                                 std::runtime_error,
+                                 "Lumped port '" << port.name
+                                 << "' was not initialized before postprocessing.");
+
+      ports.push_back(port);
+      ++port_itr;
+    }
+  };
+
+  if (settings->sublist("Postprocess").isSublist("NF2FF")) {
+    Teuchos::ParameterList & nf2ff_settings =
+      settings->sublist("Postprocess").sublist("NF2FF");
+
+    nf2ff.save = nf2ff_settings.get<bool>("save", false);
+    nf2ff.mode = nf2ff_settings.get<string>("mode", "scattering");
+    nf2ff.sideset = nf2ff_settings.get<string>("sideset", "abc");
+    nf2ff.output_file =
+      nf2ff_settings.get<string>("output file", "Results/nf2ff");
+    nf2ff.nfrequency = nf2ff_settings.get<int>("nfrequency", 1);
+    nf2ff.min_frequency =
+      nf2ff_settings.get<ScalarT>("min_frequency", 0.0);
+    nf2ff.max_frequency = nf2ff_settings.get<ScalarT>(
+      "max_frequency", nf2ff.min_frequency);
+    nf2ff.ntheta = nf2ff_settings.get<int>("ntheta", 1);
+    nf2ff.min_theta = nf2ff_settings.get<ScalarT>("min_theta", 0.0);
+    nf2ff.max_theta = nf2ff_settings.get<ScalarT>(
+      "max_theta", nf2ff.min_theta);
+    nf2ff.nphi = nf2ff_settings.get<int>("nphi", 1);
+    nf2ff.min_phi = nf2ff_settings.get<ScalarT>("min_phi", 0.0);
+    nf2ff.max_phi = nf2ff_settings.get<ScalarT>(
+      "max_phi", nf2ff.min_phi);
+
+    if (nf2ff.save) {
+      TEUCHOS_TEST_FOR_EXCEPTION(dimension != 3, std::runtime_error,
+                                 "NF2FF requires a three-dimensional simulation.");
+      TEUCHOS_TEST_FOR_EXCEPTION(nf2ff.output_file.empty(),
+                                 std::runtime_error,
+                                 "NF2FF output file must not be empty.");
+      TEUCHOS_TEST_FOR_EXCEPTION(nf2ff.mode != "scattering" &&
+                                 nf2ff.mode != "radiation",
+                                 std::runtime_error,
+                                 "NF2FF mode must be scattering or radiation.");
+      TEUCHOS_TEST_FOR_EXCEPTION(nf2ff.nfrequency <= 0 ||
+                                 nf2ff.ntheta <= 0 ||
+                                 nf2ff.nphi <= 0,
+                                 std::runtime_error,
+                                 "NF2FF nfrequency, ntheta, and nphi must be positive.");
+      TEUCHOS_TEST_FOR_EXCEPTION(nf2ff.min_frequency <= 0.0,
+                                 std::runtime_error,
+                                 "NF2FF min_frequency must be positive.");
+      TEUCHOS_TEST_FOR_EXCEPTION(nf2ff.nfrequency > 1 &&
+                                 nf2ff.max_frequency <= nf2ff.min_frequency,
+                                 std::runtime_error,
+                                 "NF2FF max_frequency must be greater than min_frequency when nfrequency is greater than one.");
+      TEUCHOS_TEST_FOR_EXCEPTION(nf2ff.max_theta < nf2ff.min_theta ||
+                                 nf2ff.max_phi < nf2ff.min_phi,
+                                 std::runtime_error,
+                                 "NF2FF angular maxima must be greater than or equal to the angular minima.");
+
+      nf2ff.frequencies.resize(nf2ff.nfrequency);
+      for (int i = 0; i < nf2ff.nfrequency; ++i) {
+        nf2ff.frequencies[i] = (nf2ff.nfrequency == 1) ?
+          nf2ff.min_frequency :
+          nf2ff.min_frequency +
+          (nf2ff.max_frequency - nf2ff.min_frequency) *
+          static_cast<ScalarT>(i)/
+          static_cast<ScalarT>(nf2ff.nfrequency - 1);
+      }
+
+      if (nf2ff.mode == "scattering") {
+        nf2ff.manual_incident_sideset =
+          settings->sublist("Physics").get<string>(
+            "incident source sideset", "");
+
+        if (settings->sublist("Physics").isSublist("Planewaves")) {
+          Teuchos::ParameterList & planewave_list =
+            settings->sublist("Physics").sublist("Planewaves");
+          vector<string> planewave_sidesets;
+          vector<int> planewave_counts;
+
+          Teuchos::ParameterList::ConstIterator source_itr =
+            planewave_list.begin();
+          while (source_itr != planewave_list.end()) {
+            const string source_name = source_itr->first;
+            TEUCHOS_TEST_FOR_EXCEPTION(
+              !planewave_list.isSublist(source_name), std::runtime_error,
+              "Each Physics: Planewaves entry must be a sublist.");
+
+            const string sideset =
+              planewave_list.sublist(source_name).get<string>(
+                "sideset", "");
+            TEUCHOS_TEST_FOR_EXCEPTION(
+              sideset.empty(), std::runtime_error,
+              "Planewave '" << source_name
+              << "' requires a sideset name.");
+
+            size_t index = planewave_sidesets.size();
+            for (size_t i = 0; i < planewave_sidesets.size(); ++i) {
+              if (planewave_sidesets[i] == sideset) {
+                index = i;
+                break;
+              }
+            }
+            if (index == planewave_sidesets.size()) {
+              planewave_sidesets.push_back(sideset);
+              planewave_counts.push_back(0);
+            }
+            ++planewave_counts[index];
+            ++source_itr;
+          }
+
+          for (size_t i = 0; i < planewave_sidesets.size(); ++i) {
+            if (planewave_sidesets[i] == nf2ff.sideset) {
+              nf2ff.automatic_planewave_index = static_cast<int>(i);
+              nf2ff.automatic_planewave_count = planewave_counts[i];
+              break;
+            }
+          }
+        }
+
+        TEUCHOS_TEST_FOR_EXCEPTION(
+          nf2ff.automatic_planewave_count > 1, std::runtime_error,
+          "Scattering NF2FF requires one automatic planewave on sideset '"
+          << nf2ff.sideset
+          << "'. Run each incident planewave separately when RCS output is required.");
+        TEUCHOS_TEST_FOR_EXCEPTION(
+          nf2ff.automatic_planewave_count == 1 &&
+          nf2ff.manual_incident_sideset == nf2ff.sideset,
+          std::runtime_error,
+          "Scattering NF2FF cannot combine an automatic planewave with the "
+          "legacy incident-field functions on the same sideset.");
+
+        nf2ff.source_te_dft.assign(
+          nf2ff.nfrequency, std::complex<ScalarT>(0.0, 0.0));
+        nf2ff.source_tm_dft.assign(
+          nf2ff.nfrequency, std::complex<ScalarT>(0.0, 0.0));
+      }
+      else {
+        importLumpedPorts(nf2ff_ports, nf2ff.nfrequency);
+      }
+
+      TEUCHOS_TEST_FOR_EXCEPTION(nf2ff.mode == "radiation" &&
+                                 nf2ff_ports.size() > 1,
+                                 std::runtime_error,
+                                 "Radiation NF2FF currently supports one lumped port per run.");
+    }
+  }
+
+  if (settings->sublist("Postprocess").isSublist("Lumped port parameters")) {
+    Teuchos::ParameterList & port_parameter_settings =
+      settings->sublist("Postprocess").sublist("Lumped port parameters");
+
+    lumped_port_parameters.save =
+      port_parameter_settings.get<bool>("save", false);
+    lumped_port_parameters.save_stored_energy_q =
+      port_parameter_settings.get<bool>("save stored energy Q", false);
+    lumped_port_parameters.radiation_sideset =
+      port_parameter_settings.get<string>("radiation sideset", "");
+    lumped_port_parameters.output_file =
+      port_parameter_settings.get<string>(
+        "output file", "Results/LumpedPort");
+    lumped_port_parameters.nfrequency =
+      port_parameter_settings.get<int>("nfrequency", 1);
+    lumped_port_parameters.min_frequency =
+      port_parameter_settings.get<ScalarT>("min_frequency", 0.0);
+    lumped_port_parameters.max_frequency =
+      port_parameter_settings.get<ScalarT>(
+        "max_frequency", lumped_port_parameters.min_frequency);
+
+    if (lumped_port_parameters.save) {
+      TEUCHOS_TEST_FOR_EXCEPTION(
+        lumped_port_parameters.output_file.empty(), std::runtime_error,
+        "Lumped port parameters output file must not be empty.");
+      TEUCHOS_TEST_FOR_EXCEPTION(
+        lumped_port_parameters.nfrequency <= 0, std::runtime_error,
+        "Lumped port parameters nfrequency must be positive.");
+      TEUCHOS_TEST_FOR_EXCEPTION(
+        lumped_port_parameters.min_frequency <= 0.0, std::runtime_error,
+        "Lumped port parameters min_frequency must be positive.");
+      TEUCHOS_TEST_FOR_EXCEPTION(
+        lumped_port_parameters.nfrequency > 1 &&
+        lumped_port_parameters.max_frequency <=
+        lumped_port_parameters.min_frequency,
+        std::runtime_error,
+        "Lumped port parameters max_frequency must be greater than min_frequency when nfrequency is greater than one.");
+
+      lumped_port_parameters.frequencies.resize(
+        lumped_port_parameters.nfrequency);
+      for (int i = 0; i < lumped_port_parameters.nfrequency; ++i) {
+        lumped_port_parameters.frequencies[i] =
+          (lumped_port_parameters.nfrequency == 1) ?
+          lumped_port_parameters.min_frequency :
+          lumped_port_parameters.min_frequency +
+          (lumped_port_parameters.max_frequency -
+           lumped_port_parameters.min_frequency) *
+          static_cast<ScalarT>(i)/
+          static_cast<ScalarT>(
+            lumped_port_parameters.nfrequency - 1);
+      }
+
+      importLumpedPorts(lumped_port_parameter_ports,
+                        lumped_port_parameters.nfrequency);
+      TEUCHOS_TEST_FOR_EXCEPTION(lumped_port_parameter_ports.empty(),
+                                 std::runtime_error,
+                                 "Lumped port parameters require Physics: Lumped ports.");
+
+      lumped_port_parameters.has_radiation_surface =
+        !lumped_port_parameters.radiation_sideset.empty();
+
+      TEUCHOS_TEST_FOR_EXCEPTION(
+        lumped_port_parameters.save_stored_energy_q &&
+        !lumped_port_parameters.has_radiation_surface,
+        std::runtime_error,
+        "Stored-energy Q requires a Lumped port parameters radiation sideset.");
+    }
+  }
+
   response_type = settings->sublist("Postprocess").get("response type", "pointwise"); // or "global"
   have_sensor_data = settings->sublist("Analysis").get("have sensor data", false);    // or "global"
   save_sensor_data = settings->sublist("Analysis").get("save sensor data", false);
@@ -360,6 +629,263 @@ void PostprocessManager<Node>::completeSetup() {
   debugger->print("**** Starting PostprocessManager::completeSetup()");
   // Meeds to happen here because ip are not defined when constructor is called
   
+  if (nf2ff.save) {
+    nf2ff_surface_groups.clear();
+
+    nf2ff.frequency_device =
+      Kokkos::View<ScalarT *, AssemblyDevice>("NF2FF frequencies", nf2ff.nfrequency);
+    auto frequency_host = create_mirror_view(nf2ff.frequency_device);
+    for (int i = 0; i < nf2ff.nfrequency; ++i) {
+      frequency_host(i) = nf2ff.frequencies[i];
+    }
+    deep_copy(nf2ff.frequency_device, frequency_host);
+
+    int local_face_count = 0;
+    for (size_t block = 0; block < assembler->boundary_groups.size(); ++block) {
+      for (size_t grp = 0; grp < assembler->boundary_groups[block].size(); ++grp) {
+        auto boundary_group = assembler->boundary_groups[block][grp];
+        if (boundary_group->sidename != nf2ff.sideset) {
+          continue;
+        }
+
+        auto wts = boundary_group->wts;
+        if (wts.extent(0) == 0 || wts.extent(1) == 0) {
+          continue;
+        }
+
+        NF2FFSurfaceGroup surface_group;
+        surface_group.block = block;
+        surface_group.group = grp;
+        surface_group.electric_E_dft =
+          Kokkos::View<ScalarT *****, AssemblyDevice>(
+            "NF2FF surface electric-field DFT",
+            nf2ff.nfrequency, wts.extent(0), wts.extent(1), 3, 2);
+        Kokkos::deep_copy(surface_group.electric_E_dft, 0.0);
+        nf2ff_surface_groups.push_back(surface_group);
+        local_face_count += static_cast<int>(wts.extent(0));
+      }
+    }
+
+    int global_face_count = 0;
+    Teuchos::reduceAll(*Comm, Teuchos::REDUCE_SUM, 1,
+                       &local_face_count, &global_face_count);
+    TEUCHOS_TEST_FOR_EXCEPTION(global_face_count == 0, std::runtime_error,
+                               "NF2FF sideset '" << nf2ff.sideset
+                               << "' does not contain any boundary quadrature points.");
+
+    nf2ff_port_groups.clear();
+    if (nf2ff.mode == "radiation") {
+      for (size_t port_index = 0; port_index < nf2ff_ports.size(); ++port_index) {
+        size_t port_block = blocknames.size();
+        for (size_t block = 0; block < blocknames.size(); ++block) {
+          if (blocknames[block] == nf2ff_ports[port_index].block_name) {
+            port_block = block;
+            break;
+          }
+        }
+
+        TEUCHOS_TEST_FOR_EXCEPTION(port_block == blocknames.size(),
+                                   std::runtime_error,
+                                   "Lumped port '" << nf2ff_ports[port_index].name
+                                   << "' references an unknown block '"
+                                   << nf2ff_ports[port_index].block_name << "'.");
+        nf2ff_ports[port_index].block = port_block;
+
+        int local_port_element_count = 0;
+        for (size_t grp = 0; grp < assembler->groups[port_block].size(); ++grp) {
+          auto wts = assembler->groups[port_block][grp]->getWts();
+          if (wts.extent(0) == 0 || wts.extent(1) == 0) {
+            continue;
+          }
+
+          NF2FFPortGroup port_group;
+          port_group.port = port_index;
+          port_group.block = port_block;
+          port_group.group = grp;
+          port_group.electric_E_dft =
+            Kokkos::View<ScalarT *****, AssemblyDevice>(
+              "NF2FF port electric-field DFT",
+              nf2ff.nfrequency, wts.extent(0), wts.extent(1), 3, 2);
+          Kokkos::deep_copy(port_group.electric_E_dft, 0.0);
+          nf2ff_port_groups.push_back(port_group);
+          local_port_element_count += static_cast<int>(wts.extent(0));
+        }
+
+        int global_port_element_count = 0;
+        Teuchos::reduceAll(*Comm, Teuchos::REDUCE_SUM, 1,
+                           &local_port_element_count,
+                           &global_port_element_count);
+        TEUCHOS_TEST_FOR_EXCEPTION(global_port_element_count == 0,
+                                   std::runtime_error,
+                                   "Lumped port '" << nf2ff_ports[port_index].name
+                                   << "' does not contain any volume quadrature points.");
+      }
+    }
+  }
+
+  if (lumped_port_parameters.save) {
+    lumped_port_parameter_surface_groups.clear();
+    lumped_port_parameter_port_groups.clear();
+    lumped_port_parameter_volume_groups.clear();
+
+    lumped_port_parameters.frequency_device =
+      Kokkos::View<ScalarT *, AssemblyDevice>(
+        "Lumped port parameter frequencies",
+        lumped_port_parameters.nfrequency);
+    auto frequency_host = create_mirror_view(
+      lumped_port_parameters.frequency_device);
+    for (int i = 0; i < lumped_port_parameters.nfrequency; ++i) {
+      frequency_host(i) = lumped_port_parameters.frequencies[i];
+    }
+    deep_copy(lumped_port_parameters.frequency_device, frequency_host);
+
+    if (lumped_port_parameters.has_radiation_surface) {
+      int local_face_count = 0;
+      for (size_t block = 0; block < assembler->boundary_groups.size();
+           ++block) {
+        for (size_t grp = 0;
+             grp < assembler->boundary_groups[block].size(); ++grp) {
+          auto boundary_group = assembler->boundary_groups[block][grp];
+          if (boundary_group->sidename != lumped_port_parameters.radiation_sideset) {
+            continue;
+          }
+
+          auto wts = boundary_group->wts;
+          if (wts.extent(0) == 0 || wts.extent(1) == 0) {
+            continue;
+          }
+
+          LumpedPortParameterSurfaceGroup surface_group;
+          surface_group.block = block;
+          surface_group.group = grp;
+          surface_group.electric_E_dft =
+            Kokkos::View<ScalarT *****, AssemblyDevice>(
+              "Lumped port parameter surface electric-field DFT",
+              lumped_port_parameters.nfrequency, wts.extent(0),
+              wts.extent(1), 3, 2);
+          Kokkos::deep_copy(surface_group.electric_E_dft, 0.0);
+          lumped_port_parameter_surface_groups.push_back(surface_group);
+          local_face_count += static_cast<int>(wts.extent(0));
+        }
+      }
+
+      int global_face_count = 0;
+      Teuchos::reduceAll(*Comm, Teuchos::REDUCE_SUM, 1,
+                         &local_face_count, &global_face_count);
+      TEUCHOS_TEST_FOR_EXCEPTION(
+        global_face_count == 0, std::runtime_error,
+        "Lumped port parameters could not find radiation sideset '"
+        << lumped_port_parameters.radiation_sideset
+        << "' for radiation-efficiency evaluation.");
+
+    }
+
+    if (lumped_port_parameters.save_stored_energy_q) {
+      int local_volume_element_count = 0;
+      for (size_t block = 0; block < assembler->groups.size(); ++block) {
+        for (size_t grp = 0; grp < assembler->groups[block].size(); ++grp) {
+          auto wts = assembler->groups[block][grp]->getWts();
+          if (wts.extent(0) == 0 || wts.extent(1) == 0) {
+            continue;
+          }
+
+          LumpedPortParameterVolumeGroup volume_group;
+          volume_group.block = block;
+          volume_group.group = grp;
+          volume_group.field_dft =
+            Kokkos::View<ScalarT *****, AssemblyDevice>(
+              "Lumped port parameter volume-field DFT",
+              lumped_port_parameters.nfrequency, wts.extent(0),
+              wts.extent(1), 6, 2);
+          volume_group.storage_coefficients =
+            Kokkos::View<ScalarT ***, AssemblyDevice>(
+              "Lumped port parameter storage coefficients",
+              wts.extent(0), wts.extent(1), 21);
+          volume_group.loss_coefficients =
+            Kokkos::View<ScalarT ***, AssemblyDevice>(
+              "Lumped port parameter loss coefficients",
+              wts.extent(0), wts.extent(1), 21);
+          volume_group.radiation_coefficients =
+            Kokkos::View<ScalarT **, AssemblyDevice>(
+              "Lumped port parameter radiation coefficients",
+              wts.extent(0), wts.extent(1));
+          Kokkos::deep_copy(volume_group.field_dft, 0.0);
+          Kokkos::deep_copy(volume_group.storage_coefficients, 0.0);
+          Kokkos::deep_copy(volume_group.loss_coefficients, 0.0);
+          Kokkos::deep_copy(volume_group.radiation_coefficients, 0.0);
+          lumped_port_parameter_volume_groups.push_back(volume_group);
+          local_volume_element_count += static_cast<int>(wts.extent(0));
+        }
+      }
+
+      int global_volume_element_count = 0;
+      Teuchos::reduceAll(*Comm, Teuchos::REDUCE_SUM, 1,
+                         &local_volume_element_count,
+                         &global_volume_element_count);
+      TEUCHOS_TEST_FOR_EXCEPTION(
+        global_volume_element_count == 0, std::runtime_error,
+        "Lumped port parameters could not find volume quadrature points for field-energy evaluation.");
+    }
+
+    for (size_t port_index = 0;
+         port_index < lumped_port_parameter_ports.size(); ++port_index) {
+      size_t port_block = blocknames.size();
+      for (size_t block = 0; block < blocknames.size(); ++block) {
+        if (blocknames[block] ==
+            lumped_port_parameter_ports[port_index].block_name) {
+          port_block = block;
+          break;
+        }
+      }
+
+      TEUCHOS_TEST_FOR_EXCEPTION(
+        port_block == blocknames.size(), std::runtime_error,
+        "Lumped port '"
+        << lumped_port_parameter_ports[port_index].name
+        << "' references an unknown block '"
+        << lumped_port_parameter_ports[port_index].block_name << "'.");
+
+      lumped_port_parameter_ports[port_index].block = port_block;
+      int local_port_element_count = 0;
+      for (size_t grp = 0; grp < assembler->groups[port_block].size();
+           ++grp) {
+        auto wts = assembler->groups[port_block][grp]->getWts();
+        if (wts.extent(0) == 0 || wts.extent(1) == 0) {
+          continue;
+        }
+
+        LumpedPortParameterPortGroup port_group;
+        port_group.port = port_index;
+        port_group.block = port_block;
+        port_group.group = grp;
+        port_group.electric_E_dft =
+          Kokkos::View<ScalarT *****, AssemblyDevice>(
+            "Lumped port parameter electric-field DFT",
+            lumped_port_parameters.nfrequency, wts.extent(0),
+            wts.extent(1), 3, 2);
+        Kokkos::deep_copy(port_group.electric_E_dft, 0.0);
+        lumped_port_parameter_port_groups.push_back(port_group);
+        local_port_element_count += static_cast<int>(wts.extent(0));
+      }
+
+      int global_port_element_count = 0;
+      Teuchos::reduceAll(*Comm, Teuchos::REDUCE_SUM, 1,
+                         &local_port_element_count,
+                         &global_port_element_count);
+      TEUCHOS_TEST_FOR_EXCEPTION(
+        global_port_element_count == 0, std::runtime_error,
+        "Lumped port '"
+        << lumped_port_parameter_ports[port_index].name
+        << "' does not contain any volume quadrature points.");
+    }
+
+    if (lumped_port_parameters.save_stored_energy_q) {
+      TEUCHOS_TEST_FOR_EXCEPTION(
+        lumped_port_parameter_ports.size() != 1, std::runtime_error,
+        "Stored-energy Q requires exactly one lumped port per run.");
+    }
+  }
+
   // Write quadrature points and weights to file if requested
   // This is useful if one want to use these as sensors
   if (write_qdata) {
