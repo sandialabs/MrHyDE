@@ -185,6 +185,17 @@ void SolverManager<Node>::incrementalForwardModel(MrHyDE_OptVector & v) {
     "SolverManager::incrementalForwardModel requires inactive scalar 'src_gate' "
     "(wrap the physical source as src_gate*(...) in Functions).");
 
+  // checkpointedAdjointModel recomputes the forward states for the gradient only. The implicit tangent
+  // and second-order sweeps read stored states, and with checkpointing nothing is stored, so the
+  // second-order sweep would read states that do not exist.
+  TEUCHOS_TEST_FOR_EXCEPTION(solver_type == "transient" && use_checkpointing && !fully_explicit
+                             && !postproc->save_solution, std::runtime_error,
+    "Error: exact Hessian-vector products are not implemented for implicit transient runs with "
+    "'forward state recovery type: checkpointing'. Remove the 'src_gate' parameter (ROL then takes "
+    "finite differences of gradients), store the forward states instead of checkpointing, or use a "
+    "step that does not apply the Hessian (for example a quasi-Newton line search without the "
+    "Hessian-vector check).");
+
   is_adjoint = false;
   params->sacadoizeParams(false);
   // Without this, a prior adjoint leaves J^T cached and the tangent solve blows up.
