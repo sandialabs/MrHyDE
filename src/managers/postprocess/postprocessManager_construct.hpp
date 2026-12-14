@@ -447,13 +447,10 @@ void PostprocessManager<Node>::setup() {
     }
   }
   else if (analysis_type == "hessian") {
-    // The column loop drives tangent and second-order adjoint sweeps. Only the fully explicit adjoint
-    // (explicitSplitAdjoint) recomputes them from checkpoints; the implicit tangent and second-order
-    // sweeps read the stored states, so implicit runs keep storing them even with checkpointing.
-    bool checkpointing = (settings->sublist("Analysis").get<string>("forward state recovery type","file")
-                          == "checkpointing");
-    bool fully_explicit = settings->sublist("Solver").get<bool>("fully explicit",false);
-    save_solution = !(checkpointing && fully_explicit);
+    // The column loop drives tangent and second-order adjoint sweeps, which read the stored states
+    // or, with checkpointing, recompute them (explicitSplitAdjoint, checkpointedAdjointModel).
+    save_solution = (settings->sublist("Analysis").get<string>("forward state recovery type","file")
+                     != "checkpointing");
   }
   
   ///////////////////////////////////////////////////

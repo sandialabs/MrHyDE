@@ -169,7 +169,8 @@ void SolverManager<Node>::adjointModel(MrHyDE_OptVector & gradient) {
 // ========================================================================================
 // Tangent sweep (Heinkenschloss 2008, Alg. 4.1 step 3): solve c_y w = -c_u v
 // with zero IC. Control set to v; src_gate=0 zeroes the physical source so the
-// RHS is -c_u v. Writes w to incr_soln.
+// RHS is -c_u v. Writes w to incr_soln (stored runs only; with checkpointing the
+// second-order sweep recomputes w).
 // ========================================================================================
 
 template<class Node>
@@ -184,17 +185,6 @@ void SolverManager<Node>::incrementalForwardModel(MrHyDE_OptVector & v) {
   TEUCHOS_TEST_FOR_EXCEPTION(!params->isParameter("src_gate"), std::runtime_error,
     "SolverManager::incrementalForwardModel requires inactive scalar 'src_gate' "
     "(wrap the physical source as src_gate*(...) in Functions).");
-
-  // checkpointedAdjointModel recomputes the forward states for the gradient only. The implicit tangent
-  // and second-order sweeps read stored states, and with checkpointing nothing is stored, so the
-  // second-order sweep would read states that do not exist.
-  TEUCHOS_TEST_FOR_EXCEPTION(solver_type == "transient" && use_checkpointing && !fully_explicit
-                             && !postproc->save_solution, std::runtime_error,
-    "Error: exact Hessian-vector products are not implemented for implicit transient runs with "
-    "'forward state recovery type: checkpointing'. Remove the 'src_gate' parameter (ROL then takes "
-    "finite differences of gradients), store the forward states instead of checkpointing, or use a "
-    "step that does not apply the Hessian (for example a quasi-Newton line search without the "
-    "Hessian-vector check).");
 
   is_adjoint = false;
   params->sacadoizeParams(false);
@@ -213,21 +203,28 @@ void SolverManager<Node>::incrementalForwardModel(MrHyDE_OptVector & v) {
     postproc->incr_soln[set]->reset();
   }
 
-  // Tangent IC is zero even if the deck's forward IC is not.
-  vector<vector_RCP> w = this->setInitial();
-  for (size_t set=0; set<w.size(); ++set) {
-    w[set]->putScalar(0.0);
-  }
+  // With implicit checkpointing, checkpointedAdjointModel recomputes the tangent states during the
+  // second-order sweep and sets up the zero initial state itself, so no tangent sweep is run here;
+  // it uses the control set to v above
+  bool implicit_checkpointed = (solver_type == "transient" && use_checkpointing && !fully_explicit);
 
-  if (solver_type == "steady-state") {
-    this->steadySolver(w);
-  }
-  else if (solver_type == "transient") {
-    // With checkpointing, explicitSplitAdjoint recomputes the tangent states itself, so a sweep here
-    // would store nothing and compute nothing that is used
-    if (!(use_checkpointing && fully_explicit)) {
-      MrHyDE_OptVector dummy_gradient;
-      this->transientSolver(w, dummy_gradient, initial_time, final_time);
+  if (!implicit_checkpointed) {
+    // Tangent IC is zero even if the deck's forward IC is not.
+    vector<vector_RCP> w = this->setInitial();
+    for (size_t set=0; set<w.size(); ++set) {
+      w[set]->putScalar(0.0);
+    }
+
+    if (solver_type == "steady-state") {
+      this->steadySolver(w);
+    }
+    else if (solver_type == "transient") {
+      // With checkpointing, explicitSplitAdjoint recomputes the tangent states itself, so a sweep here
+      // would store nothing and compute nothing that is used
+      if (!(use_checkpointing && fully_explicit)) {
+        MrHyDE_OptVector dummy_gradient;
+        this->transientSolver(w, dummy_gradient, initial_time, final_time);
+      }
     }
   }
 
@@ -266,10 +263,11 @@ void SolverManager<Node>::incrementalAdjointModel(MrHyDE_OptVector & hessvec) {
       trk_guard = std::make_unique<ScalarParamGuard<decltype(params)>>(params, "trk_gate");
     }
 
-    // With checkpointing, explicitSplitAdjoint recomputes the tangent states, which need the
-    // tangent right-hand side of incrementalForwardModel: control v, physical source off
+    // With checkpointing, explicitSplitAdjoint (fully explicit) or checkpointedAdjointModel (implicit)
+    // recomputes the tangent states, which need the tangent right-hand side of incrementalForwardModel:
+    // control v, physical source off
     std::unique_ptr<ScalarParamGuard<decltype(params)>> src_guard;
-    if (use_checkpointing && fully_explicit && solver_type == "transient") {
+    if (use_checkpointing && solver_type == "transient") {
       src_guard = std::make_unique<ScalarParamGuard<decltype(params)>>(params, "src_gate");
     }
 
@@ -303,7 +301,14 @@ void SolverManager<Node>::incrementalAdjointModel(MrHyDE_OptVector & hessvec) {
       }
     }
     else if (solver_type == "transient") {
-      this->transientSolver(p, hessvec, initial_time, final_time);
+      if (use_checkpointing && !fully_explicit) {
+        // The second-order sweep reads only the tangent states w^k and w^{k-1}, as the stored-state
+        // branch of transientSolver does, so recomputing w from checkpoints is enough
+        this->checkpointedAdjointModel(hessvec, true);
+      }
+      else {
+        this->transientSolver(p, hessvec, initial_time, final_time);
+      }
     }
 
     is_adjoint = false;

@@ -11,7 +11,7 @@
 // ========================================================================================
 
 template<class Node>
-void SolverManager<Node>::checkpointedAdjointModel(MrHyDE_OptVector & gradient) {
+void SolverManager<Node>::checkpointedAdjointModel(MrHyDE_OptVector & gradient, const bool & incremental) {
 
   debugger->print("**** Starting SolverManager::checkpointedAdjointModel ...");
 
@@ -77,6 +77,11 @@ void SolverManager<Node>::checkpointedAdjointModel(MrHyDE_OptVector & gradient) 
   // state at the schedule's current position, starting at u_0
   is_adjoint = false;
   vector<vector_RCP> sol_carried = this->setInitial();
+  // The tangent state starts at zero, as incrementalForwardModel does for stored runs; its strong
+  // Dirichlet data come from the deck, so they must be zero
+  if (incremental) {
+    sol_carried[set]->putScalar(0.0);
+  }
   if (usestrongDBCs) {
     assembler->updatePhysicsSet(set);
     this->setDirichlet(set, sol_carried[set]);
@@ -232,12 +237,14 @@ void SolverManager<Node>::checkpointedAdjointModel(MrHyDE_OptVector & gradient) 
     // the trajectory should not be in full storage - that is the memory saving.
     // ask without indexing, since the container may be empty
     size_t states_in_storage = 0;
-    vector<vector<ScalarT> > all_times = postproc->soln[set]->extractAllTimes();
+    auto & storage = incremental ? postproc->incr_soln : postproc->soln;
+    vector<vector<ScalarT> > all_times = storage[set]->extractAllTimes();
     if (all_times.size() > 0) {
       states_in_storage = all_times[0].size();
     }
 
-    cout << endl << "**** Checkpointed adjoint complete" << endl;
+    cout << endl << (incremental ? "**** Checkpointed second-order adjoint complete"
+                                 : "**** Checkpointed adjoint complete") << endl;
     cout << "****   time steps               : " << num_steps << endl;
     cout << "****   checkpoints stored       : " << num_checkpoints << endl;
     cout << "****   forward solves used      : " << num_forward_solves

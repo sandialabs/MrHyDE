@@ -245,8 +245,15 @@ public:
    * Same gradient as adjointModel, but stores num_checkpoints states instead of
    * the whole trajectory and recomputes the rest, so the result is exact rather
    * than approximate.  Costs num_steps + minExtraForwardSteps forward solves.
+   *
+   * With incremental = true it is the second-order adjoint of a Hessian-vector
+   * product instead: the recomputed states are the tangent states w (zero initial
+   * state, control set to the direction v by incrementalForwardModel, src_gate held
+   * at 0 by the caller), and
+   * the reverse sweep adds into the Hessian-vector product.  The caller holds
+   * postproc->is_incremental_adjoint.
    */
-  void checkpointedAdjointModel(MrHyDE_OptVector & gradient);
+  void checkpointedAdjointModel(MrHyDE_OptVector & gradient, const bool & incremental = false);
   
   /** @brief Tangent sweep for hessVec (c_y w = -c_u v) */
   void incrementalForwardModel(MrHyDE_OptVector & v);
