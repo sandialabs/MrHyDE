@@ -77,6 +77,13 @@ Comm(Comm_), settings(settings_), mesh(mesh_), disc(disc_), physics(physics_), a
   
   use_param_mass = settings->sublist("Solver").get<bool>("use parameter mass",false);
   
+  const bool use_param_riesz = settings->sublist("Solver").isSublist("Parameter Riesz map");
+  use_param_mass = use_param_mass || use_param_riesz;
+  Teuchos::ParameterList no_riesz;
+  Teuchos::ParameterList & rset = use_param_riesz ?
+                                  settings->sublist("Solver").sublist("Parameter Riesz map") : no_riesz;
+  param_riesz.parse(rset, use_param_riesz);
+  
   line_search = false;//settings->sublist("Solver").get<bool>("Use Line Search","false");
   store_adjPrev = false;
   isTransient = false;
@@ -89,6 +96,7 @@ Comm(Comm_), settings(settings_), mesh(mesh_), disc(disc_), physics(physics_), a
   
   // Explicit integration mode - may disable some features
   fully_explicit = settings->sublist("Solver").get<bool>("fully explicit",false);
+  print_mass = settings->sublist("Solver").get<bool>("print mass",false);
   
   initial_type = settings->sublist("Solver").get<string>("initial type","L2-projection");
   

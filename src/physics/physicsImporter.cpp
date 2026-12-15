@@ -46,7 +46,9 @@
 #include "phase_elliptic.hpp"
 #include "levelSet.hpp"
 #include "maxwell_bianisotropic.hpp"
+#include "maxwell_general.hpp"
 #include "mhd.hpp"
+#include "induction.hpp"
 
 #if defined(MrHyDE_ENABLE_MIRAGE)
 #include "mirage.hpp"
@@ -55,6 +57,8 @@
 #if defined(MrHyDE_ENABLE_PIEZO)
 #include "piezo_maxwell.hpp"
 #include "piezo_mechanics.hpp"
+#include "piezo_potential.hpp"
+#include "piezo_elastodynamics.hpp"
 #include "full_tensor.hpp"
 #endif
 
@@ -147,6 +151,11 @@ vector<Teuchos::RCP<PhysicsBase<EvalT> > > PhysicsImporter<EvalT>::import(vector
     if (modname == "maxwell bianisotropic") {
       modules.push_back(Teuchos::rcp(new maxwell_bianisotropic<EvalT>(settings, dimension) ) );
     }
+	
+    // Maxwell with general anisotropic/bianisotropic lossy materials
+    if (modname == "maxwell general") {
+      modules.push_back(Teuchos::rcp(new maxwell_general<EvalT>(settings, dimension) ) );
+    }
     
     // Multiple Species PhaseField
     if (modname == "msphasefield") {
@@ -166,6 +175,11 @@ vector<Teuchos::RCP<PhysicsBase<EvalT> > > PhysicsImporter<EvalT>::import(vector
     // MHD
     if (modname == "MHD" || modname == "mhd") {
       modules.push_back(Teuchos::rcp(new MHD<EvalT>(settings, dimension) ) );
+    }
+    
+    // induction
+    if (modname == "induction") {
+      modules.push_back(Teuchos::rcp(new induction<EvalT>(settings, dimension) ) );
     }
     
     // Hartmann
@@ -278,6 +292,14 @@ vector<Teuchos::RCP<PhysicsBase<EvalT> > > PhysicsImporter<EvalT>::import(vector
     // Physics for Piezo
     if (modname == "piezo mechanics"){
         modules.push_back(Teuchos::rcp(new piezo_mechanics<EvalT>(settings, dimension) ) );
+    }
+    // Physics for Piezo
+    if (modname == "piezo potential" ){
+        modules.push_back(Teuchos::rcp(new piezo_potential<EvalT>(settings, dimension) ) );
+    }
+    // Physics for Piezo
+    if (modname == "piezo elastodynamics" ){
+        modules.push_back(Teuchos::rcp(new piezo_elastodynamics<EvalT>(settings, dimension) ) );
     }
     #endif
     

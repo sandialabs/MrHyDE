@@ -444,8 +444,12 @@ void PostprocessManager<Node>::writeSolution(vector<vector_RCP> &current_soln, c
         for (size_t grp = 0; grp < assembler->groups[block].size(); ++grp)
         {
           auto eID = assembler->groups[block][grp]->localElemID;
-          int set = 0; // TMW: why is this hard-coded?
-          assembler->performGather(set, block, grp, sol_kv[set], 0, 0);
+          // updateWorkset seeds every set's solution into the workset, but only
+          // performGather copies a set's current solution into the group data, so
+          // gather all sets; with set 0 only, later sets' fields used a stale solution.
+          for (size_t set = 0; set < sol_kv.size(); ++set) {
+            assembler->performGather(set, block, grp, sol_kv[set], 0, 0);
+          }
           assembler->performGather(0, block, grp, params_kv[0], 4, 0);
           assembler->updateWorkset(block, grp, 0, 0, true);
           assembler->wkset[block]->setTime(currenttime);
@@ -490,8 +494,10 @@ void PostprocessManager<Node>::writeSolution(vector<vector_RCP> &current_soln, c
         for (size_t grp = 0; grp < assembler->groups[block].size(); ++grp)
         {
           auto eID = assembler->groups[block][grp]->localElemID;
-          int set = 0; // TMW: why is this hard-coded?
-          assembler->performGather(set, block, grp, sol_kv[set], 0, 0);
+          // Gather every set's solution, as for the extra cell fields above.
+          for (size_t set = 0; set < sol_kv.size(); ++set) {
+            assembler->performGather(set, block, grp, sol_kv[set], 0, 0);
+          }
           assembler->updateWorkset(block, grp, 0, 0, true);
           assembler->wkset[block]->setTime(currenttime);
 
@@ -558,6 +564,41 @@ void PostprocessManager<Node>::writeSolution(vector<vector_RCP> &current_soln, c
         name = "mesh_data";
         mesh->setCellFieldData(name, blockID, myElements, cdata);
       }
+      
+      // Check if quadrature data is used
+      if (assembler->mesh->have_quadrature_data) {
+
+        // Allocate storage for elements data and seed (on host)
+        Kokkos::View<ScalarT*, HostDevice> cdata("data", myElements.size());
+       
+        // Fill on host
+        for (size_t grp = 0; grp < assembler->groups[block].size(); ++grp) {
+          Kokkos::View<ScalarT **, AssemblyDevice> data = assembler->groups[block][grp]->data;
+          auto wts = assembler->groups[block][grp]->getWts();
+          Kokkos::View<LO *, AssemblyDevice> eID = assembler->groups[block][grp]->localElemID;
+
+          // Copy element IDs to host
+          auto host_eID = Kokkos::create_mirror_view(eID);
+          Kokkos::deep_copy(host_eID, eID);
+          
+          // Copy element IDs to host
+          for (size_type elem=0; elem<wts.extent(0); elem++) {
+            ScalarT elemvol = 0.0;
+            ScalarT val = 0.0;
+            for (size_type pt=0; pt<wts.extent(1); pt++) {
+              val += data(elem,pt)*wts(elem,pt);
+              elemvol += wts(elem,pt);
+            }
+            cdata(host_eID(elem)) = val/elemvol;
+          }
+        }
+
+        // Write to file
+        string name = "quadrature data";
+        mesh->setCellFieldData(name, blockID, myElements, cdata);
+        
+      }
+
 
       ////////////////////////////////////////////////////////////////
       // Group number

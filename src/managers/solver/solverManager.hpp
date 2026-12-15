@@ -20,9 +20,27 @@
 #include "solutionStorage.hpp"
 #include "revolve.hpp"
 #include "linearAlgebraInterface.hpp"
+#include "block_prec/CrsFilter.hpp"
+#include "param_riesz/ParamRieszConfig.hpp"
 #include "MrHyDE_Debugger.hpp"
 
+// For auxiliary-space setup on HCURL block.
+#include "Panzer_Interpolation.hpp"
+#include "Panzer_DOFManager.hpp"
+#include "Panzer_IntrepidFieldPattern.hpp"
+#include "Thyra_TpetraLinearOp.hpp"
+#include "Thyra_TpetraThyraWrappers.hpp"
+
+#include <unordered_map>
+
 namespace MrHyDE {
+
+// H(grad)/H(curl) bases a split named for the RefMaxwell/Maxwell1 auxiliary spaces.
+struct AuxiliaryBasisSpec {
+  std::string hgrad_name, hcurl_name;
+  int hgrad_order = 1, hcurl_order = 1;
+  bool p_multigrid = false;
+};
 
 /**
  * @class SolverManager
@@ -77,6 +95,14 @@ public:
    * @brief Set up mass matrix actions for discretized parameters.
    */
   void setupDiscretizedParamMass();
+  vector<bool> resolveParamRieszMetric();
+  void completeParamRieszDiagonal(matrix_RCP & riesz, vector_RCP & diag);
+  // The metric's Krylov solve on the rows the assembly reached, the nonzeros of assembled_diag.
+  Teuchos::RCP<MrHyDE_ParamRiesz> buildIterativeParamRiesz(const vector_RCP & assembled_diag);
+  // D0 from nodes to parameter edges, nodal coordinates, and the constant fields as edge vectors.
+  void buildParamGradient(matrix_RCP & D0,
+                          Teuchos::RCP<Tpetra::MultiVector<typename Teuchos::ScalarTraits<ScalarT>::coordinateType,LO,GO,Node> > & coords,
+                          vector_RCP & nullspace);
   
   /**
    * @brief Assign a Butcher tableau to a physics set.
@@ -94,6 +120,67 @@ public:
   
   /** @brief Configure fixed DOFs based on settings */
   void setupFixedDOFs(Teuchos::RCP<Teuchos::ParameterList> & settings);
+  /** @brief Build A-block auxiliary-space data (D0, M1, coords) for block-triangular RefMaxwell. */
+  void setupBlockTriangularAuxiliary(const size_t & set,
+                                     const Teuchos::RCP<LinearSolverContext<Node> > & cntxt);
+  // Assemble the set mass and cache one block of it per variable.
+  void assembleAuxiliaryMass(const size_t & set,
+                             const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
+                             matrix_RCP & assembled_mass_matrix,
+                             std::vector<Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > > & blockMaps);
+  // Resolve the auxiliary bases; false when only the block mass matrices are needed.
+  bool resolveAuxiliaryBases(const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
+                             AuxiliaryBasisSpec & bases);
+  // One-field Panzer DOF manager over every element block.
+  Teuchos::RCP<panzer::DOFManager> buildAuxDofManager(const Teuchos::RCP<panzer::ConnManager> & conn,
+                                                      const std::string & field,
+                                                      const std::vector<basis_RCP> & blockBases,
+                                                      const bool orientations);
+  // Auxiliary GID to the primary GID of the same element DOF; throws on any mismatch.
+  std::unordered_map<GO,GO> auxToPrimaryGids(const size_t & set,
+                                             const Teuchos::RCP<panzer::DOFManager> & aux,
+                                             const std::string & field,
+                                             const size_t var,
+                                             const std::string & label);
+  // Primary row to auxiliary row LID; every owned row must pair with an owned auxiliary row.
+  Kokkos::View<LO*, LA_device> primaryRowTable(const Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > & primary_map,
+                                               const Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > & aux_map,
+                                               const std::unordered_map<GO,GO> & aux2prim,
+                                               const std::string & label);
+  // Build D0 on the primary edge numbering and M1 on the edge block.
+  void buildAuxiliaryGradient(const size_t & set,
+                              const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
+                              const AuxiliaryBasisSpec & bases,
+                              const matrix_RCP & assembled_mass_matrix,
+                              const std::vector<Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > > & blockMaps,
+                              size_t & edgeBlock,
+                              Teuchos::RCP<panzer::DOFManager> & hgrad_dof,
+                              Teuchos::RCP<panzer::DOFManager> & hcurl_dof);
+  // Discrete curl from the H(curl) target into the H(div) pivot, for 'exact-curl'.
+  void buildAuxiliaryCurl(const size_t & set,
+                          const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
+                          const std::vector<Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > > & blockMaps);
+  // Build nodal coordinates, lumped nodal mass, and the edge coordinates.
+  void buildAuxiliaryNodalData(const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
+                               const AuxiliaryBasisSpec & bases,
+                               const Teuchos::RCP<panzer::DOFManager> & hgrad_dof,
+                               const std::vector<Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > > & blockMaps,
+                               const size_t edgeBlock);
+  // Coordinates and lumped mass of the H(grad) DOFs on nodal_map; returns GID to coordinates.
+  std::map<GO, std::vector<double> >
+  computeAuxiliaryNodalData(const Teuchos::RCP<panzer::DOFManager> & hgrad_dof,
+                            const std::string & hgrad_name,
+                            const int hgrad_order,
+                            const Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > & nodal_map,
+                            Teuchos::RCP<typename RefMaxwellData<Node>::LA_CoordMultiVector> & coords,
+                            Teuchos::RCP<LA_MultiVector> & lumped_mass);
+  // p-multigrid coarse level: order-1 D0, P from H(curl)_1 into the E rows, nodal coords and mass.
+  void buildPMultigridCoarseData(const size_t & set,
+                                 const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
+                                 const AuxiliaryBasisSpec & bases,
+                                 const Teuchos::RCP<panzer::DOFManager> & hcurl_dof,
+                                 const size_t edgeBlock,
+                                 const Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > & edge_block_map);
   
   /** @brief Finalize workset allocation for assembly */
   void finalizeWorkset();
@@ -125,10 +212,10 @@ public:
    */
   void checkpointedAdjointModel(MrHyDE_OptVector & gradient);
   
-  /** @brief Incremental forward solve (for Hessian-vector products) */
-  void incrementalForwardModel(ScalarT & objective);
+  /** @brief Tangent sweep for hessVec (c_y w = -c_u v) */
+  void incrementalForwardModel(MrHyDE_OptVector & v);
   
-  /** @brief Incremental adjoint solve (for Hessian-vector products) */
+  /** @brief Second-order adjoint for hessVec; assembles Hv */
   void incrementalAdjointModel(MrHyDE_OptVector & hessvec);
   
   /** @brief Solve steady-state PDE */
@@ -194,6 +281,9 @@ public:
   
   /** @brief Generate initial solution vector(s) */
   vector<vector_RCP> setInitial();
+  
+  /** @brief Generate initial solution vector(s) */
+  void setInitial(vector<vector_RCP> & initial_solns, const size_t & set);
   
   /** @brief Assign a batch ID for multi-sample solves */
   void setBatchID(const LO & bID);
@@ -322,6 +412,8 @@ public:
   bool allowBacktracking;        // Allow Newton backtracking
   bool store_vectors;            // Store iteration histories
   bool use_param_mass;           // Use parameter mass matrix
+  ParamRieszConfig param_riesz;  // metric config; see param_riesz/ParamRieszConfig.hpp
+  bool print_mass;           // print mass matrix and lumped mass
   
   vector<vector<vector<ScalarT>>> scalarDirichletValues; // Dirichlet data per set/block/var
   vector<vector<vector<ScalarT>>> scalarInitialValues;   // Initial state per set/block/var
@@ -351,7 +443,7 @@ public:
   vector<vector_RCP> du_over;            // Overlapped Newton increment
   vector<vector_RCP> restart_solution;   // Stored restart state
   vector<vector_RCP> restart_adjoint_solution; // Stored restart adjoint
-  
+
   vector<vector_RCP> q_pcg, z_pcg, p_pcg, r_pcg; // PCG storage
   vector<vector_RCP> p_pcg_over, q_pcg_over;     // Overlapped PCG storage
   

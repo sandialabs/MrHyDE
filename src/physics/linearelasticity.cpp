@@ -47,8 +47,9 @@ linearelasticity<EvalT>::linearelasticity(Teuchos::ParameterList & settings, con
   incplanestress = settings.get<bool>("incplanestress",false);
   useLame = settings.get<bool>("use Lame parameters",true);
   addBiot = settings.get<bool>("Biot",false);
-  
-  modelparams = Kokkos::View<ScalarT*,AssemblyDevice>("parameters for LE",5); 
+  use_quadrature_data = settings.get<bool>("use quadrature data",false);
+    
+  modelparams = Kokkos::View<ScalarT*,AssemblyDevice>("parameters for LE",5);
   auto modelparams_host = Kokkos::create_mirror_view(modelparams); 
  
   modelparams_host(0) = settings.get<ScalarT>("form_param",1.0);
@@ -103,8 +104,14 @@ void linearelasticity<EvalT>::volumeResidual() {
     if (spaceDim > 2) {
       source_dz = functionManager->evaluate("source dz","ip");
     }
+    if (use_quadrature_data) {
+      mu = Vista<EvalT>(wkset->extra_data);
+    }
+    else {
+      mu = functionManager->evaluate("mu","ip");
+    }
     lambda = functionManager->evaluate("lambda","ip");
-    mu = functionManager->evaluate("mu","ip");
+    
   }
   
   // fills in stress tensor
@@ -1305,9 +1312,16 @@ std::vector<string> linearelasticity<EvalT>::getDerivedNames() {
 template<class EvalT>
 std::vector<Kokkos::View<EvalT**,ContLayout,AssemblyDevice> > linearelasticity<EvalT>::getDerivedValues() {
   std::vector<View_EvalT2> derived;
-  
-  auto lambda = functionManager->evaluate("lambda","ip");
-  auto mu = functionManager->evaluate("mu","ip");
+
+  // Same lambda and mu as volumeResidual, so derived stress matches the solve.
+  Vista<EvalT> lambda, mu;
+  if (use_quadrature_data) {
+    mu = Vista<EvalT>(wkset->extra_data);
+  }
+  else {
+    mu = functionManager->evaluate("mu","ip");
+  }
+  lambda = functionManager->evaluate("lambda","ip");
   this->computeStress(lambda, mu, false);
   auto stress = stress_vol;
 

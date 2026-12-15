@@ -188,15 +188,18 @@ public:
    * @param mass Reference-counted pointer to the mass matrix to be filled.
    * @param massdiag Reference-counted pointer to the vector storing the diagonal of the mass matrix.
    */
-  void getWeightedMass(const size_t & set, matrix_RCP & mass, vector_RCP & massdiag);
-  
+  void getWeightedMass(const size_t & set, matrix_RCP & mass, vector_RCP & massdiag,
+                       const bool use_unit_weights = false);
+
   /**
    * @brief Compute the parameter mass matrix and its diagonal.
    *
    * @param mass Reference-counted pointer to the parameter mass matrix.
    * @param massdiag Reference-counted pointer to the vector storing the diagonal of the mass matrix.
    */
-  void getParamMass(matrix_RCP & mass, vector_RCP & massdiag);
+  void getParamMass(matrix_RCP & mass, vector_RCP & massdiag,
+                    const ScalarT & l2_weight, const ScalarT & seminorm_weight,
+                    const vector<bool> & include_block);
   
   /**
    * @brief Compute the weight vector for a given set.
@@ -2024,6 +2027,10 @@ CompressedView<View_Sc3> getWeightedMass(const int & block, const size_t & grp,
  */
 CompressedView<View_Sc3> getParamMass(const int & block, const size_t & grp);
 
+// Element contribution to the parameter Riesz operator.
+CompressedView<View_Sc3> getParamRiesz(const int & block, const size_t & grp,
+                                       const ScalarT & l2_weight, const ScalarT & seminorm_weight);
+
 /**
  * @brief Retrieve face-based mass matrix entries.
  *
@@ -2090,6 +2097,16 @@ void importNewMicrostructure(int & randSeed, View_Sc2 seeds);
  * @return Vector of subgrid model identifiers.
  */
 vector<vector<int> > identifySubgridModels();
+
+/**
+ * @brief Configure incident plane-wave functions.
+ */
+void configurePlanewaves();
+
+/**
+ * @brief Configure lumped-port source and conductivity functions.
+ */
+void configureLumpedPorts();
 
 /**
  * @brief Create user-defined and physics-specific functions for the problem.

@@ -26,7 +26,10 @@ using namespace MrHyDE;
 template<class Node>
 bool LinearAlgebraInterface<Node>::getJacobianReuse(const size_t & set) {
   bool reuse = false;
-  if (context[set]->reuse_matrix && context[set]->have_matrix) {
+  // have_matrix is set when the matrix is allocated, so also require that it was assembled:
+  // a step whose residual is zero skips the solve and leaves the cached matrix unfilled.
+  if (context[set]->reuse_matrix && context[set]->have_matrix &&
+      context[set]->matrix->isFillComplete()) {
     reuse = true;
   }
   return reuse;
@@ -82,7 +85,16 @@ Teuchos::RCP<Teuchos::ParameterList> LinearAlgebraInterface<Node>::getBelosParam
   belosList->set("Maximum Iterations",    maxLinearIters); // Maximum number of iterations allowed
   belosList->set("Num Blocks", maxLinearIters);
   belosList->set("Convergence Tolerance", linearTOL);    // Relative convergence tolerance requested
-  belosList->set("Estimate Condition Number", doCondEst); // Only implemented in Belos for Pseudo Block CG, based on AztecOO
+
+  if (block_prec::toUpperAsciiCopy(cntxt->belos_type) == "GCRODR") {
+    Teuchos::ParameterList & solverList = settings->sublist("Solver");
+    belosList->set("Num Blocks", solverList.get<int>("Num Blocks", 30));
+    belosList->set("Num Recycled Blocks", solverList.get<int>("Num Recycled Blocks", 20));
+    belosList->set("Maximum Restarts", solverList.get<int>("Maximum Restarts", 100));
+  }
+  if (block_prec::toUpperAsciiCopy(cntxt->belos_type) != "MINRES") {
+    belosList->set("Estimate Condition Number", doCondEst); // Only implemented in Belos for Pseudo Block CG, based on AztecOO
+  }
   if (verbosity > 9) {
     belosList->set("Verbosity", Belos::Errors + Belos::Warnings + Belos::StatusTestDetails);
   }
@@ -99,16 +111,21 @@ Teuchos::RCP<Teuchos::ParameterList> LinearAlgebraInterface<Node>::getBelosParam
   if (disc->block_names.size() == 1) {
     numEqns = disc->physics->num_vars[0][0];
   }
-  belosList->set("number of equations", numEqns);
+  if (block_prec::toUpperAsciiCopy(cntxt->belos_type) != "MINRES") {
+    belosList->set("number of equations", numEqns);
+  }
   
   belosList->set("Output Style", Belos::Brief);
   belosList->set("Implicit Residual Scaling", belos_residual_scaling);
   
   if (cntxt->belos_sublist.name() != "empty") {
-    //Teuchos::ParameterList inputParams = settings->sublist("Solver").sublist(belosSublist);
     belosList->setParameters(cntxt->belos_sublist);
   }
-  
+  // Propagate the merged flexible-GMRES flag into Belos parameters.
+  if (cntxt->flexible_gmres) {
+    belosList->set("Flexible Gmres", true);
+  }
+
   return belosList;
 }
 
@@ -132,6 +149,17 @@ template<class Node>
 void LinearAlgebraInterface<Node>::resetJacobian() {
   for (size_t set=0; set<context.size(); ++set) {
     context[set]->reset();
+  }
+}
+
+// ========================================================================================
+// ========================================================================================
+
+template<class Node>
+void LinearAlgebraInterface<Node>::startSweep(const bool adjoint) {
+  this->resetAllJacobian();
+  for (size_t set=0; set<context.size(); ++set) {
+    context[set]->setSweepKind(adjoint);
   }
 }
 
@@ -345,14 +373,35 @@ void LinearAlgebraInterface<Node>::writeStateToFile(vector<vector_RCP> & soln,
     Tpetra::MatrixMarket::Writer<LA_MultiVector>::writeDenseFile(ss.str(),*(soln[set]));
   }
 }
+
 // ========================================================================================
 // ========================================================================================
 
 template<class Node>
-void LinearAlgebraInterface<Node>::writeVectorToFile(ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > & vec, string & filename) {
+void LinearAlgebraInterface<Node>::writeROLVectorToFile(ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > & vec, string & filename) {
   Teuchos::TimeMonitor localtimer(*writefiletimer);
   
   Tpetra::MatrixMarket::Writer<LA_MultiVector>::writeDenseFile(filename,vec->getVector());
+}
+
+// ========================================================================================
+// ========================================================================================
+
+template<class Node>
+void LinearAlgebraInterface<Node>::writeVectorToFile(vector_RCP & vec, string & filename) {
+  Teuchos::TimeMonitor localtimer(*writefiletimer);
+  
+  Tpetra::MatrixMarket::Writer<LA_MultiVector>::writeDenseFile(filename,*vec);
+}
+
+// ========================================================================================
+// ========================================================================================
+
+template<class Node>
+void LinearAlgebraInterface<Node>::writeMatrixToFile(matrix_RCP & mat, string & filename) {
+  Teuchos::TimeMonitor localtimer(*writefiletimer);
+  
+  Tpetra::MatrixMarket::Writer<LA_CrsMatrix>::writeSparseFile(filename,*mat);
 }
 
 // ========================================================================================

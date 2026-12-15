@@ -7,6 +7,265 @@
  ************************************************************************/
 
 // ========================================================================================
+// Rank-0 section banner.
+// ========================================================================================
+
+static void printSectionBanner(int rank, const std::string & title) {
+  if (rank != 0) return;
+  static const std::string rule(65, '=');
+  std::cout << "\n" << rule << "\n"
+            << "  " << title << "\n"
+            << rule << std::endl;
+}
+
+// ========================================================================================
+// Best rel err over ROL FD table rows [h, analytic, FD, abs_err].
+// ========================================================================================
+
+static std::pair<double,double>
+computeBestRelErr(const std::vector<std::vector<ScalarT>> & fd_table) {
+  double best_rel = std::numeric_limits<double>::infinity();
+  double best_h   = 0.0;
+  if (fd_table.empty()) return {0.0, 0.0};
+  for (const auto & row : fd_table) {
+    if (row.size() < 4) continue;
+    double h       = row[0];
+    double a       = row[1];
+    double abs_err = row[3];
+    double denom   = std::max(std::abs(a), 1.0e-300);
+    double rel     = std::abs(abs_err) / denom;
+    if (rel < best_rel) { best_rel = rel; best_h = h; }
+  }
+  if (!std::isfinite(best_rel)) best_rel = 0.0;
+  return {best_rel, best_h};
+}
+
+// ========================================================================================
+// Run checkGradient with optional point redirect + curvature-trap hint.
+// If "FD Check Random Seed" is set, randomize x for the check only, then restore.
+// Summary tag, e.g. GRAD-CHECK.
+// ========================================================================================
+
+template<typename CheckFn>
+static void runFDGradientCheck(Teuchos::ParameterList & ROLsettings,
+                               Teuchos::RCP<ROL::Vector<ScalarT>> x,
+                               int rank,
+                               const char * tag,
+                               CheckFn && checkFn) {
+  Teuchos::RCP<ROL::Vector<ScalarT>> x_save = Teuchos::null;
+  if (ROLsettings.sublist("General").isParameter("FD Check Random Seed")) {
+    int seed = ROLsettings.sublist("General").get<int>("FD Check Random Seed", 1);
+    ScalarT scale = ROLsettings.sublist("General").get<double>("FD Check Random Scale", 1.0);
+    x_save = x->clone();
+    x_save->set(*x);
+    srand(seed);
+    x->randomize(-scale, scale);
+    if (rank == 0) {
+      cout << std::scientific << std::setprecision(2);
+      cout << "[FDCHECK-REDIRECT] FD check redirected to random parameter "
+           << "vector (seed=" << seed << ", scale=" << scale
+           << "). Optimizer initial iterate is unchanged.\n";
+    }
+  }
+
+  auto fd_table = checkFn();
+
+  // Best rel err across tested h; hint if check fails (best_rel > 1).
+  if (rank == 0 && !fd_table.empty()) {
+    auto [best_rel, best_h] = computeBestRelErr(fd_table);
+    cout << std::scientific << std::setprecision(2);
+    cout << "[" << tag << "] best rel_err = " << best_rel
+         << "   at h = " << best_h << "\n";
+    if (best_rel > 1.0) {
+      cout << "[FDCHECK-HINT] best rel_err > 1.\n"
+           << "  Likely causes and fixes:\n"
+           << "    1) Degenerate start point: g.d is at the noise floor, so FD sees\n"
+           << "       curvature and noise, not the gradient.\n"
+           << "       Fix: 'FD Check Random Seed: 42' under Analysis:ROL2:General:\n"
+           << "       (does not change the optimizer's initial iterate).\n"
+           << "    2) A dominant regularizer weight makes the check validate the reg\n"
+           << "       path, not the state-adjoint objective path.\n"
+           << "       Fix: zero every Regularization functions weight. If the\n"
+           << "       remaining signal is below FD noise, raise 'FD Check Random\n"
+           << "       Scale' (default 1.0).\n";
+    }
+  }
+
+  if (!Teuchos::is_null(x_save)) {
+    x->set(*x_save);
+  }
+}
+
+// ========================================================================================
+// FD-check direction. seed_offset keeps checkHessSym directions distinct.
+// ========================================================================================
+
+static void seedDirection(Teuchos::ParameterList & ROLsettings,
+                          Teuchos::RCP<ROL::Vector<ScalarT>> & dir,
+                          int seed_offset) {
+  auto & general = ROLsettings.sublist("General");
+  if (general.get("FD Check Use Ones Vector", false)) {
+    dir->setScalar(1.0);
+    return;
+  }
+  if (general.isParameter("FD Check Seed")) {
+    int seed = general.get<int>("FD Check Seed", 1);
+    srand(seed + seed_offset);
+  }
+  else {
+    srand(time(NULL));
+  }
+  dir->randomize();
+  if (general.isParameter("FD Scale")) {
+    ScalarT scale = general.get<double>("FD Scale", 1.0);
+    dir->scale(scale);
+  }
+}
+
+// ========================================================================================
+// Algebraic HessVec checks for LQ problems (H*0, bilinearity, Rayleigh).
+// ========================================================================================
+
+static void runAlgebraicHvChecks(Teuchos::ParameterList & ROLsettings,
+                                 Teuchos::RCP<ROL::Vector<ScalarT>> x,
+                                 Teuchos::RCP<ROL::Objective<ScalarT>> obj,
+                                 int rank) {
+  Teuchos::RCP<ROL::Vector<ScalarT>> v1 = x->clone();
+  Teuchos::RCP<ROL::Vector<ScalarT>> v2 = x->clone();
+  seedDirection(ROLsettings, v1, 2);
+  seedDirection(ROLsettings, v2, 3);
+
+  Teuchos::RCP<ROL::Vector<ScalarT>> Hv1 = x->clone();
+  Teuchos::RCP<ROL::Vector<ScalarT>> Hv2 = x->clone();
+  Teuchos::RCP<ROL::Vector<ScalarT>> zero_v = x->clone();
+  Teuchos::RCP<ROL::Vector<ScalarT>> Hz    = x->clone();
+  ScalarT tol = 1.0e-14;
+
+  // [HV-ZERO] H*0 must be exactly zero.
+  zero_v->zero();
+  Hz->zero();
+  obj->hessVec(*Hz, *zero_v, *x, tol);
+  ScalarT hv0 = Hz->norm();
+
+  Hv1->zero();
+  Hv2->zero();
+  obj->hessVec(*Hv1, *v1, *x, tol);
+  obj->hessVec(*Hv2, *v2, *x, tol);
+
+  // [HV-BILINEARITY] H(a*v1 + b*v2) - (a*Hv1 + b*Hv2) must be zero (exact identity on LQ).
+  const ScalarT a = 1.7;
+  const ScalarT b = -0.3;
+  Teuchos::RCP<ROL::Vector<ScalarT>> vc = x->clone();
+  Teuchos::RCP<ROL::Vector<ScalarT>> Hvc = x->clone();
+  vc->zero();
+  vc->axpy(a, *v1);
+  vc->axpy(b, *v2);
+  Hvc->zero();
+  obj->hessVec(*Hvc, *vc, *x, tol);
+  Teuchos::RCP<ROL::Vector<ScalarT>> ref = x->clone();
+  ref->zero();
+  ref->axpy(a, *Hv1);
+  ref->axpy(b, *Hv2);
+  ScalarT ref_norm = ref->norm();
+  ref->axpy(-1.0, *Hvc);
+  ScalarT bilin_abs = ref->norm();
+  ScalarT bilin_rel = (ref_norm > 0.0 ? bilin_abs / ref_norm : bilin_abs);
+
+  // [HV-RAYLEIGH] <v_i, H v_i> must be nonneg on convex LQ.
+  // Check for accidental sign flip in the second-order adjoint RHS.
+  ScalarT ray1 = v1->apply(*Hv1);
+  ScalarT ray2 = v2->apply(*Hv2);
+
+  if (rank == 0) {
+    std::cout << "[HV-ZERO] || H*0 || = " << hv0 << std::endl;
+    std::cout << "[HV-BILINEARITY] || H(a*v1+b*v2) - (a*Hv1 + b*Hv2) || = " << bilin_abs
+              << "   relative = " << bilin_rel << std::endl;
+    std::cout << "[HV-RAYLEIGH] <v1, H v1> = " << ray1
+              << "   <v2, H v2> = " << ray2 << std::endl;
+  }
+}
+
+// ========================================================================================
+// Shared FD / hessVec / secant checks for ROLSolve and ROL2Solve.
+// ========================================================================================
+
+static void runOptCheckBlock(Teuchos::ParameterList & ROLsettings,
+                             Teuchos::RCP<ROL::Vector<ScalarT>> x,
+                             Teuchos::RCP<ROL::Objective<ScalarT>> obj,
+                             int rank) {
+  Teuchos::RCP<ROL::Vector<ScalarT>> d = x->clone();
+  seedDirection(ROLsettings, d, 0);
+
+  printSectionBanner(rank, "Gradient check");
+  runFDGradientCheck(ROLsettings, x, rank, "GRAD-CHECK", [&]() {
+    return obj->checkGradient(*x, *d, (rank == 0));
+  });
+
+  auto & general = ROLsettings.sublist("General");
+
+  // ROL's "apply and dual" line catches a metric that reaches dot() but not dual().
+  if (general.get("Do vector check", false)) {
+    printSectionBanner(rank, "Vector space check");
+    // checkVector works from the vector it is called on, so a deck whose initial
+    // iterate is zero makes every line of it vacuously zero. Seed all three.
+    Teuchos::RCP<ROL::Vector<ScalarT>> vx = x->clone(), vy = x->clone(), vz = x->clone();
+    seedDirection(ROLsettings, vx, 1);
+    seedDirection(ROLsettings, vy, 2);
+    seedDirection(ROLsettings, vz, 3);
+    std::vector<ScalarT> vcheck = vx->checkVector(*vy, *vz, (rank == 0), std::cout);
+    ScalarT worst = 0.0;
+    for (size_t i=0; i<vcheck.size(); ++i) { worst = std::max(worst, std::abs(vcheck[i])); }
+    const ScalarT scale = std::max(vx->norm(), std::max(vy->norm(), vz->norm()));
+    if (rank == 0) {
+      std::cout << "[VECTOR-CHECK] worst consistency error = " << worst
+                << "   relative to max ||x|| = " << (scale > 0.0 ? worst/scale : worst) << std::endl;
+    }
+  }
+
+  if (general.get("Do exact hessvec check", false)) {
+    printSectionBanner(rank, "Hessian-vector check");
+    runFDGradientCheck(ROLsettings, x, rank, "HESSVEC-CHECK", [&]() {
+      return obj->checkHessVec(*x, *d, (rank == 0));
+    });
+
+    printSectionBanner(rank, "Hessian symmetry check");
+    Teuchos::RCP<ROL::Vector<ScalarT>> d2 = x->clone();
+    seedDirection(ROLsettings, d2, 1);
+    obj->checkHessSym(*x, *d, *d2, (rank == 0));
+  }
+
+  if (general.get("Do algebraic hessvec check", false)) {
+    printSectionBanner(rank, "Algebraic Hessian-vector checks");
+    runAlgebraicHvChecks(ROLsettings, x, obj, rank);
+  }
+
+  if (general.get("Do secant identity check", false)) {
+    printSectionBanner(rank, "Secant identity check");
+    // For LQ / affine grad: Hv = grad(x+v) - grad(x) at unit step.
+    Teuchos::RCP<ROL::Vector<ScalarT>> gx  = x->clone();
+    Teuchos::RCP<ROL::Vector<ScalarT>> gxv = x->clone();
+    Teuchos::RCP<ROL::Vector<ScalarT>> xv  = x->clone();
+    Teuchos::RCP<ROL::Vector<ScalarT>> hv  = x->clone();
+    ScalarT gtol = 1.0e-14;
+
+    obj->gradient(*gx, *x, gtol);
+    xv->set(*x);
+    xv->axpy(1.0, *d);
+    obj->gradient(*gxv, *xv, gtol);
+    obj->hessVec(*hv, *d, *x, gtol);
+
+    gxv->axpy(-1.0, *gx);
+    ScalarT ref = gxv->norm();
+    gxv->axpy(-1.0, *hv);
+    ScalarT err = gxv->norm();
+    if (rank == 0) {
+      std::cout << "[SECANT-IDENTITY] || Hv - (grad(x+v) - grad(x)) || = " << err
+                << "   relative = " << (ref > 0 ? err/ref : err) << std::endl;
+    }
+  }
+}
+
+// ========================================================================================
 // ========================================================================================
 
 void AnalysisManager::run()
@@ -87,6 +346,9 @@ void AnalysisManager::run(std::string &analysis_type) {
   else if (analysis_type == "ROL2") {
     this->ROL2Solve();
   }
+  else if (analysis_type == "hessian") {
+    this->hessianSolve();
+  }
   else if (analysis_type == "ROLStoch") {
     this->ROLStochSolve();
   }
@@ -112,7 +374,7 @@ void AnalysisManager::run(std::string &analysis_type) {
   }
   else {
     std::cout << "Unknown analysis option: " << analysis_type << std::endl;
-    std::cout << "Valid and tested options: dry run, forward, adjoint, forward+adjoint, UQ, ROL, ROL2, DCI" << std::endl;
+    std::cout << "Valid and tested options: dry run, forward, adjoint, forward+adjoint, UQ, ROL, ROL2, hessian, DCI" << std::endl;
   }
   
   // There are several cases where one may want to write the parameters to file
@@ -465,36 +727,7 @@ void AnalysisManager::ROLSolve()
   // Comparing a gradient/Hessian with finite difference approximation
   if (ROLsettings.sublist("General").get("Do grad+hessvec check", true))
   {
-    // Gradient and Hessian check
-    // direction for gradient check
-
-    Teuchos::RCP<ROL::Vector<ScalarT>> d = x->clone();
-
-    if (ROLsettings.sublist("General").get("FD Check Use Ones Vector", false))
-    {
-      d->setScalar(1.0);
-    }
-    else
-    {
-      if (ROLsettings.sublist("General").isParameter("FD Check Seed"))
-      {
-        int seed = ROLsettings.get("FD Check Seed", 1);
-        srand(seed);
-      }
-      else
-      {
-        srand(time(NULL)); // initialize random seed
-      }
-      d->randomize();
-      if (ROLsettings.sublist("General").isParameter("FD Scale"))
-      {
-        ScalarT scale = ROLsettings.sublist("General").get<double>("FD Scale", 1.0);
-        d->scale(scale);
-      }
-    }
-
-    // check gradient and Hessian-vector computation using finite differences
-    obj->checkGradient(*x, *d, (comm_->getRank() == 0));
+    runOptCheckBlock(ROLsettings, x, obj, comm_->getRank());
   }
 
   // Teuchos::Time timer("Optimization Time", true);
@@ -545,17 +778,6 @@ void AnalysisManager::ROLSolve()
     x->print(respOUT2);
     respOUT2.close();
   }
-
-  /*
-   if (settings_->sublist("postproc_ess").get("write Hessian",false)){
-   obj->printHess(settings_->sublist("postproc_ess").get("Hessian output file","hess.dat"),x,comm_->getRank());
-   }
-   if (settings_->sublist("Analysis").get("write output",false)) {
-   ScalarT val = 0.0;
-   solver_->forwardModel(val);
-   //postproc_->writeSolution(settings_->sublist("postproc_ess").get<string>("Output File","output"));
-   }
-   */
 
   if (postproc_plot)
   {
@@ -683,39 +905,41 @@ void AnalysisManager::ROL2Solve()
     // std::cout << "Finished generating data for inversion " << std::endl;
   }
 
-  // Comparing a gradient/Hessian with finite difference approximation
-  if (ROLsettings.sublist("General").get("Do grad+hessvec check", true))
+  // diagnostic flags
+  const bool do_mag_check = ROLsettings.sublist("General").get<bool>("Do magnitude check", false);
+  const bool do_gh_check = ROLsettings.sublist("General").get("Do grad+hessvec check", true);
+
+  // Magnitude check: one forward solve, then restore x if we redirected the probe.
+  if (do_mag_check)
   {
-    // Gradient and Hessian check
-    // direction for gradient check
-
-    Teuchos::RCP<ROL::Vector<ScalarT>> d = x->clone();
-
-    if (ROLsettings.sublist("General").get("FD Check Use Ones Vector", false))
-    {
-      d->setScalar(1.0);
-    }
-    else
-    {
-      if (ROLsettings.sublist("General").isParameter("FD Check Seed"))
-      {
-        int seed = ROLsettings.get("FD Check Seed", 1);
-        srand(seed);
-      }
-      else
-      {
-        srand(time(NULL)); // initialize random seed
-      }
-      d->randomize();
-      if (ROLsettings.sublist("General").isParameter("FD Scale"))
-      {
-        ScalarT scale = ROLsettings.sublist("General").get<double>("FD Scale", 1.0);
-        d->scale(scale);
+    Teuchos::RCP<ROL::Vector<ScalarT>> x_save = Teuchos::null;
+    if (ROLsettings.sublist("General").isParameter("FD Check Random Seed")) {
+      int seed = ROLsettings.sublist("General").get<int>("FD Check Random Seed", 1);
+      ScalarT scale = ROLsettings.sublist("General").get<double>("FD Check Random Scale", 1.0);
+      x_save = x->clone();
+      x_save->set(*x);
+      srand(seed);
+      x->randomize(-scale, scale);
+      if (comm_->getRank() == 0) {
+        cout << "\n[MAGNITUDE-CHECK] probe at seeded random ctrl (seed=" << seed
+             << ", scale=" << scale << ").\n";
       }
     }
+    else if (comm_->getRank() == 0) {
+      cout << "\n[MAGNITUDE-CHECK] probe at the deck's initial iterate.\n";
+    }
+    RealT tol = 1.0e-14;
+    obj->value(*x, tol);
+    postproc_->reportUnweightedMagnitudes();
+    if (!Teuchos::is_null(x_save)) {
+      x->set(*x_save);
+    }
+  }
 
-    // check gradient and Hessian-vector computation using finite differences
-    obj->checkGradient(*x, *d, (comm_->getRank() == 0));
+  // Comparing a gradient/Hessian with finite difference approximation
+  if (do_gh_check)
+  {
+    runOptCheckBlock(ROLsettings, x, obj, comm_->getRank());
   }
 
   // Teuchos::Time timer("Optimization Time", true);
@@ -736,25 +960,22 @@ void AnalysisManager::ROL2Solve()
 
   // ScalarT optTime = timer.stop();
 
-  /*
-   if (settings_->sublist("postproc_ess").get("write Hessian",false)){
-   obj->printHess(settings_->sublist("postproc_ess").get("Hessian output file","hess.dat"),x,comm_->getRank());
-   }
-   if (settings_->sublist("Analysis").get("write output",false)) {
-   ScalarT val = 0.0;
-   solver_->forwardModel(val);
-   //postproc_->writeSolution(settings_->sublist("postproc_ess").get<string>("Output File","output"));
-   }
-   */
-
-  if (postproc_plot)
-  {
-    postproc_->write_solution = true;
-    string outfile = "output_after_optimization.exo";
-    postproc_->setNewExodusFile(outfile);
+  bool want_report = postproc_plot
+                     || postproc_->compute_error
+                     || postproc_->compute_response
+                     || postproc_->compute_integrated_quantities
+                     || postproc_->compute_flux_response;
+  if (want_report) {
+    postproc_->resetErrors(); // report() otherwise dumps all ROL forwards
+    postproc_->write_solution = postproc_plot;
+    if (postproc_plot) {
+      string outfile = "output_after_optimization.exo";
+      postproc_->setNewExodusFile(outfile);
+    }
     ScalarT objfun = 0.0;
     solver_->forwardModel(objfun);
-    if (ROLsettings.sublist("General").get("Disable source on final output", false))
+    if (postproc_plot
+        && ROLsettings.sublist("General").get("Disable source on final output", false))
     {
       vector<bool> newflags(1, false);
       solver_->physics->updateFlags(newflags);
@@ -762,8 +983,9 @@ void AnalysisManager::ROL2Solve()
       postproc_->setNewExodusFile(outfile);
       solver_->forwardModel(objfun);
     }
+    postproc_->report();
   }
-  
+
   if (settings_->sublist("Analysis").get("save parameters to file",false) ) {
     string filebase = settings_->sublist("Analysis").get("parameters file","params");
     MrHyDE_OptVector xtmp = params_->getCurrentVector();
@@ -850,7 +1072,11 @@ void AnalysisManager::ROLStochSolve()
   {
     Teuchos::RCP<ROL::Vector<ScalarT>> dx = x->clone();
     dx->randomize();
-    obj->checkGradient(*x, *dx, true, *outStream);
+    printSectionBanner(comm_->getRank(), "Gradient check");
+    runFDGradientCheck(ROLsettings, x, comm_->getRank(),
+                       "GRAD-CHECK", [&]() {
+      return obj->checkGradient(*x, *dx, true, *outStream);
+    });
   }
 
   std::string init_iter_file = ROLsettings.sublist("General").get("Initial Iterate File", "error");
@@ -1396,7 +1622,7 @@ MrHyDE_OptVector AnalysisManager::recoverParametersFromFile() {
     }
   }
   
-  MrHyDE_OptVector newparams(field_params, scalar_params, 1.0, params_->diagParamMass, params_->paramMass, comm_->getRank());
+  MrHyDE_OptVector newparams(field_params, scalar_params, 1.0, params_->diagParamMass, params_->paramRiesz, comm_->getRank());
   return newparams;
   
 }
@@ -1467,7 +1693,7 @@ void AnalysisManager::writeOptVectorToFile(MrHyDE_OptVector & vec, string & file
         ss << filebase << ".field." << t << ".mm";
         string filename = ss.str();
         ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > currvec = currfield[t];
-        solver_->linalg->writeVectorToFile(currvec, filename);
+        solver_->linalg->writeROLVectorToFile(currvec, filename);
       }
     }
     else {
@@ -1475,7 +1701,7 @@ void AnalysisManager::writeOptVectorToFile(MrHyDE_OptVector & vec, string & file
       ss << filebase << ".field.0.mm";
       string filename = ss.str();
       ROL::Ptr<ROL::TpetraMultiVector<ScalarT> > currvec = currfield[0];
-      solver_->linalg->writeVectorToFile(currvec, filename);
+      solver_->linalg->writeROLVectorToFile(currvec, filename);
       
     }
   }
