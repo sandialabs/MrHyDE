@@ -63,6 +63,13 @@ def bar(text):
     if not v <= 1e-12:
       fails.append('operator check %.2e: %s' % (v, l.strip()[:100]))
     worst = max(worst, v) if v == v else worst
+  # The source is on: the forward step moves E even at zero control
+  nde = [fl(m.group(1)) for m in re.finditer(r'forward E step .*\|dE\| = ' + NUM, text)]
+  if not nde or not all(v > 0 for v in nde):
+    fails.append('forward E step |dE| not > 0 in every line (source off?): %s' % nde)
+  ngate = text.count('[EXPLICIT-SRC-GATE] residual at zero state and control is 0')
+  if ngate != 1:
+    fails.append('%d [EXPLICIT-SRC-GATE] lines, expected 1' % ngate)
   info['operator lines'] = len(op)
   info['operator worst'] = worst
   return fails, info

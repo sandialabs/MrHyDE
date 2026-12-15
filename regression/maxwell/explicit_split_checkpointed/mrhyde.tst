@@ -18,7 +18,9 @@ desc = ''' Revolve checkpointing in the explicit E/B split adjoint
 (forward state recovery type: checkpointing). The same ROL2 gradient, hessVec and secant
 checks run with stored forward states and with 1, 3 and 10 checkpoints (second-order
 split, 25 steps, 4 ranks). Pass:
-  1. every check line printed by ROL is identical to the stored run, character for character;
+  1. every check line printed by ROL is identical to the stored run, character for character
+     (the source in the middle block is on, and the stored run prints the
+     [EXPLICIT-SRC-GATE] line once, so the checkpointed runs must too);
   2. each [EXPLICIT-CHECKPOINT] line recomputes exactly the Revolve minimum number of steps
      (325, 90 and 63 for 1, 3 and 10 checkpoints) and leaves no E or B state in storage;
   3. checkpointing together with 'explicit adjoint operator check' stops with its message.
@@ -47,8 +49,9 @@ def run(name):
 
 rc, text = run('stored')
 ref = [l for l in text.splitlines() if CHECK.search(l)]
-ok = rc == 0 and len(ref) > 10 and not CKPT.search(text)
-print('%s  stored: exit %d, %d check lines' % ('pass' if ok else 'FAIL', rc, len(ref)))
+ngate = text.count('[EXPLICIT-SRC-GATE] residual at zero state and control is 0')
+ok = rc == 0 and len(ref) > 10 and not CKPT.search(text) and ngate == 1
+print('%s  stored: exit %d, %d check lines, %d src_gate check lines' % ('pass' if ok else 'FAIL', rc, len(ref), ngate))
 if not ok:
   status += 1
 

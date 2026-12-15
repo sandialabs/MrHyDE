@@ -138,8 +138,10 @@ ANONYMOUS:
       gt: 'cos(2*pi*fc*(t-toff))'
       timebub: '(pi*sigmaJ*(t-toff))*(pi*sigmaJ*(t-toff))'
       toff: '50.0e-15'
-      zmin: '-0.404e-6'
-      zmax: '0.404e-6'
+      # Source window: the 4 cells of this block (z in [-4.44e-6, 4.44e-6]) put their Gauss points at
+      # |z| = 0.47e-6 to 3.97e-6, so the window must reach past 0.47e-6 for the source to be nonzero.
+      zmin: '-4.0e-6'
+      zmax: '4.0e-6'
     eblock-0_0_5:
       current x: 'curl(ctrl_current)[x]'
       current y: 'curl(ctrl_current)[y]'

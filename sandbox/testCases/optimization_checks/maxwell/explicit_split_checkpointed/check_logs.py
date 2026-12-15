@@ -20,8 +20,9 @@ status = 0
 
 rc, text = run('stored')
 ref = [l for l in text.splitlines() if CHECK.search(l)]
-ok = rc == 0 and len(ref) > 10 and not CKPT.search(text)
-print('%s  stored: exit %d, %d check lines' % ('PASS' if ok else 'FAIL', rc, len(ref)))
+ngate = text.count('[EXPLICIT-SRC-GATE] residual at zero state and control is 0')
+ok = rc == 0 and len(ref) > 10 and not CKPT.search(text) and ngate == 1
+print('%s  stored: exit %d, %d check lines, %d src_gate check lines' % ('PASS' if ok else 'FAIL', rc, len(ref), ngate))
 if not ok:
   status += 1
 

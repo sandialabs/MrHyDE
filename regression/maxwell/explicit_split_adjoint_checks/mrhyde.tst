@@ -16,7 +16,8 @@ def sh(cmd):
 
 desc = ''' AD-free adjoint of the fully explicit E/B split (3D Maxwell, 9-block z-slab on
 4 ranks, HCURL control in two blocks, absorbing sigma at both ends, EM-energy objective
-plus L2 and curl regularization, 25 steps). Three decks:
+plus L2 and curl regularization, 25 steps; a current pulse in the middle block, multiplied
+by src_gate). Three decks:
   flag         explicit split second order: true, PEC z ends
   fwe_pec      first-order split, PEC z ends
   fwe_natural  first-order split, no Dirichlet condition
@@ -27,6 +28,11 @@ Each must pass, at round-off:
   [HV-RAYLEIGH]                            both > 0
   [EXPLICIT-ADJOINT-CHECK] lines           every relative difference <= 1e-12
     (transpose identities of each step, half step, tangent test)
+  forward E step lines                     |dE| > 0, also at zero control (the source is on)
+  [EXPLICIT-SRC-GATE]                      printed once: with src_gate = 0 the residual at
+                                           zero state and control vanished at every step
+A fourth deck, guard_srcgate, is fwe_pec with the source not multiplied by src_gate; it
+must stop with the message of that check.
 The objective is quadratic in the control, so the secant identity checks hessVec
 exactly; the finite-difference Hessian-vector table and the Hessian symmetry check are
 left to the longer version of this test in
@@ -93,6 +99,12 @@ def bar(text):
     if not v <= 1e-12:
       fails.append('operator check %.2e: %s' % (v, l.strip()[:100]))
     worst = max(worst, v) if v == v else worst
+  nde = [fl(m.group(1)) for m in re.finditer(r'forward E step .*\|dE\| = ' + NUM, text)]
+  if not nde or not all(v > 0 for v in nde):
+    fails.append('forward E step |dE| not > 0 in every line (source off?): %s' % nde)
+  ngate = text.count('[EXPLICIT-SRC-GATE] residual at zero state and control is 0')
+  if ngate != 1:
+    fails.append('%d [EXPLICIT-SRC-GATE] lines, expected 1' % ngate)
   info['operator lines'] = len(op)
   info['operator worst'] = worst
   return fails, info
@@ -110,6 +122,14 @@ for name in ('flag', 'fwe_pec', 'fwe_natural'):
     print('      ' + f)
   if fails:
     status += 1
+
+msg = 'with src_gate = 0 the residual of physics set Eeqn at zero state and control is not zero'
+rc = sh('mpiexec -n 4 ../../mrhyde input_guard_srcgate.yaml > mrhyde_guard_srcgate.log 2>&1')
+text = open('mrhyde_guard_srcgate.log', errors='replace').read()
+ok = rc != 0 and msg in text
+print('%s  guard_srcgate: exit %d, message %s' % ('pass' if ok else 'FAIL', rc, 'found' if msg in text else 'missing'))
+if not ok:
+  status += 1
 
 if its.opts.clean and not status:
   status += its.call('rm -f mrhyde_*.log')

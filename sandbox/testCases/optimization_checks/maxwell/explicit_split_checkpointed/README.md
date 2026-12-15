@@ -8,7 +8,7 @@ a shorter version, `regression/maxwell/explicit_split_checkpointed` (25 steps, 1
 check); this one runs 100 steps with both.
 
 Problem: the slab deck of `../explicit_split_adjoint_checks` with the second-order split
-(`explicit split second order: true`), 100 steps, 4 ranks.
+(`explicit split second order: true`), 100 steps, 4 ranks, source on.
 
 | Deck | State recovery |
 | --- | --- |
@@ -34,6 +34,8 @@ PASS or FAIL per check, and `run_check.sh` exits with the number of failures.
 
 1. Every check line ROL prints (gradient and Hessian-vector tables, symmetry, the
    algebraic and secant lines) is identical, character for character, to the stored run.
+   The stored run prints the `[EXPLICIT-SRC-GATE]` line exactly once, so the checkpointed
+   runs must too.
 2. Each `[EXPLICIT-CHECKPOINT]` line reports 100 steps and c checkpoints, recomputes
    exactly the Revolve minimum number of steps (590 for c = 3, 322 for c = 10), and
    leaves no E or B state in storage.
