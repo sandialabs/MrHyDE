@@ -1099,7 +1099,7 @@ void SolverManager<Node>::explicitLinearResidual(const size_t & set, vector_RCP 
 
   // r is affine; its constant part (physical sources, nonzero boundary data) must be multiplied by
   // src_gate in the deck. With the gate at 0 the residual is the linear part itself; a constant term
-  // left out stays in the result, with no error. The guard restores the value the gate
+  // left out would stay in the result (explicitSplitAdjoint checks for one in its first sweep). The guard restores the value the gate
   // had (already 0 inside the checkpointed second-order sweep of the Hessian).
   TEUCHOS_TEST_FOR_EXCEPTION(!params->isParameter("src_gate"), std::runtime_error,
     "Error: the explicit adjoint requires the inactive scalar parameter 'src_gate' "
@@ -1146,7 +1146,7 @@ void SolverManager<Node>::explicitLinearResidual(const size_t & set, vector_RCP 
 // src_gate at 0 while it evaluates the residual).
 // Requires constant eps and mu, no Neumann (ABC) condition on B, the EM-energy objective, and a deck
 // that multiplies by src_gate every term independent of (E, B, p), such as sources and nonzero boundary
-// data: a term left out stays in r^lin.
+// data: a term left out would stay in r^lin. The first sweep of a run checks this at every step time.
 //
 // Hessian-vector products (incrementalAdjointModel): the scheme is affine in (E, B, p) and J is a
 // homogeneous quadratic in (E, B), so H v = -(1/eps) F^T mu_E with the same sweep driven by
@@ -1713,6 +1713,34 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
 
   // ---------------------------- backward sweep ----------------------------
 
+  // Once per run, in the first sweep: with src_gate at 0 the residual at zero state and control must
+  // vanish at the step times t_N, ..., t_1 the sweep uses and at t_0, where the Hessian's tangent forward
+  // (incrementalForwardModel, gate at 0) takes its first step and the half step. Otherwise the deck has a
+  // term that depends on none of (E, B, p) without the gate (a source, nonzero boundary data), which would
+  // stay in r^lin and give a wrong derivative. Rows of fixed DOFs are left out: the mass solve drops them.
+  // The 1-norm, unlike the max norm, also turns a NaN entry into a failure.
+  const bool check_gate = !explicit_gate_checked;
+  vector_RCP zero_E_gate;
+  if (check_gate) {
+    zero_E_gate = linalg->getNewOverlappedVector(0);
+    zero_E_gate->putScalar(0.0);
+  }
+  auto checkGate = [&](const ScalarT & t) {
+    for (size_t set=0; set<2; ++set) {
+      vector_RCP r0 = linalg->getNewVector(set);
+      this->explicitLinearResidual(set, zero_E_gate, zero_B_over, r0);
+      this->zeroExplicitFixedDOFs(set, r0);
+      Teuchos::Array<typename Teuchos::ScalarTraits<ScalarT>::magnitudeType> nrm(1);
+      r0->norm1(nrm);
+      std::stringstream msg;
+      msg << "Error: with src_gate = 0 the residual of physics set " << setnames[set]
+          << " at zero state and control is not zero (sum of |r| = " << nrm[0] << ", step from t = " << t
+          << "). A term that depends on none of the states and the control (a source, nonzero boundary data)"
+          << " is not multiplied by src_gate; the explicit adjoint would keep it and give a wrong derivative.";
+      TEUCHOS_TEST_FOR_EXCEPTION(!(nrm[0] == 0.0), std::runtime_error, msg.str());
+    }
+  };
+
   for (size_t timeiter=0; timeiter<numFwdSteps; ++timeiter) {
 
     size_t n = numFwdSteps-timeiter;
@@ -1730,6 +1758,10 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
     current_time = t_n;
     postproc->setTimeIndex(n);
     assembler->updateStage(0, current_time, deltat);
+
+    if (check_gate) {
+      checkGate(current_time);
+    }
 
     // Bbar^n = dJ/dB^n + Bbar^{n+1} - 1/(mu eps) r_B(mu_E^{n+1})
     // (second-order split: B^n enters J at the record t_{n+1}, so B^N does not enter)
@@ -1775,6 +1807,20 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
     std::swap(muE_over, muE_next_over);
 
     is_final_time = false;
+  }
+
+  if (check_gate) {
+    const ScalarT t_last = current_time;
+    current_time = initial_time;
+    assembler->updateStage(0, current_time, deltat);
+    checkGate(current_time);
+    current_time = t_last;
+    assembler->updateStage(0, current_time, deltat);
+    explicit_gate_checked = true;
+    if (Comm->getRank() == 0) {
+      cout << "[EXPLICIT-SRC-GATE] residual at zero state and control is 0 with src_gate = 0 for all "
+           << numFwdSteps + 1 << " step times t_0, ..., t_N" << endl;
+    }
   }
 
   if (use_checkpointing && Comm->getRank() == 0) {

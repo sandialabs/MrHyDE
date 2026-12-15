@@ -507,6 +507,7 @@ public:
   bool compute_fwd_sens;         // Whether forward sensitivities are computed
 
   bool use_checkpointing;        // Use Revolve checkpointing for the transient adjoint
+  bool explicit_gate_checked = false; // explicitSplitAdjoint has checked, at every step, that src_gate = 0 leaves no constant residual
   int num_checkpoints;           // Checkpoint budget when use_checkpointing is true
   int num_forward_solves;        // Forward solves used by the last checkpointed gradient
   bool forward_step_cut = false; // True if the last forward sweep cut its time step
