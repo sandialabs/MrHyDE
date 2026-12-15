@@ -1049,8 +1049,9 @@ void SolverManager<Node>::zeroExplicitFixedDOFs(const size_t & set, vector_RCP &
 }
 
 // ========================================================================================
-// Linear part of the explicit residual: res = r(x,y) - r(0,0) with r = -R (what assembleRes
-// returns), zero discretized parameters and zero time derivative for the current set
+// Linear part of the explicit residual: res = r(x,y,p) with r = -R (what assembleRes returns),
+// the physical source switched off by src_gate = 0 and zero time derivative for the current set.
+// p defaults to zero discretized parameters. linear_part = false: the full residual, source included.
 // ========================================================================================
 
 template<class Node>
@@ -1088,11 +1089,6 @@ void SolverManager<Node>::explicitLinearResidual(const size_t & set, vector_RCP 
     }
   };
 
-  vector_RCP zero0 = linalg->getNewOverlappedVector(0);
-  vector_RCP zero1 = linalg->getNewOverlappedVector(1);
-  zero0->putScalar(0.0);
-  zero1->putScalar(0.0);
-
   if (Teuchos::is_null(p_over)) {
     p_over = pzero;
   }
@@ -1101,41 +1097,15 @@ void SolverManager<Node>::explicitLinearResidual(const size_t & set, vector_RCP 
     return;
   }
 
-  // r is affine: r(0,0) holds the physical source. Adjoint vectors can be many orders of magnitude
-  // below the source, so r(x,y) - r(0,0) would cancel catastrophically. Evaluate at s*(x,y,p) with
-  // max norm 1e100 instead, so the linear part dominates, and divide by s.
-  Teuchos::Array<typename Teuchos::ScalarTraits<ScalarT>::magnitudeType> nrm(1);
-  ScalarT maxnorm = 0.0;
-  x_over->normInf(nrm);
-  maxnorm = std::max(maxnorm, (ScalarT)nrm[0]);
-  y_over->normInf(nrm);
-  maxnorm = std::max(maxnorm, (ScalarT)nrm[0]);
-  p_over->normInf(nrm);
-  maxnorm = std::max(maxnorm, (ScalarT)nrm[0]);
-  if (maxnorm < std::numeric_limits<ScalarT>::min()) {
-    res->putScalar(0.0);
-    return;
-  }
-  // Scale in two steps (normalize, then 1e100) and undo it in two steps: a single factor
-  // 1e100/maxnorm overflows for maxnorm < ~1e-208, and maxnorm*1e-100 underflows likewise
-  ScalarT inv_norm = 1.0/maxnorm;
-  vector_RCP xs = linalg->getNewOverlappedVector(0), ys = linalg->getNewOverlappedVector(1);
-  xs->update(inv_norm, *x_over, 0.0);
-  xs->scale(1.0e100);
-  ys->update(inv_norm, *y_over, 0.0);
-  ys->scale(1.0e100);
-  vector_RCP ps = pzero;
-  if (p_over != pzero) {
-    ps = linalg->getNewOverlappedParamVector();
-    ps->update(inv_norm, *p_over, 0.0);
-    ps->scale(1.0e100);
-  }
-  vector_RCP res0 = linalg->getNewVector(set);
-  evalRes(xs, ys, ps, res);
-  evalRes(zero0, zero1, pzero, res0);
-  res->update(-1.0, *res0, 1.0);
-  res->scale(1.0e-100);
-  res->scale(maxnorm);
+  // r is affine; its constant part (physical sources, nonzero boundary data) must be multiplied by
+  // src_gate in the deck. With the gate at 0 the residual is the linear part itself; a constant term
+  // left out stays in the result, with no error. The guard restores the value the gate
+  // had (already 0 inside the checkpointed second-order sweep of the Hessian).
+  TEUCHOS_TEST_FOR_EXCEPTION(!params->isParameter("src_gate"), std::runtime_error,
+    "Error: the explicit adjoint requires the inactive scalar parameter 'src_gate' "
+    "(wrap the physical source as src_gate*(...) in Functions).");
+  ScalarParamGuard<decltype(params)> gate_guard(params, "src_gate", true);
+  evalRes(x_over, y_over, p_over, res);
 }
 
 // ========================================================================================
@@ -1172,9 +1142,11 @@ void SolverManager<Node>::explicitLinearResidual(const size_t & set, vector_RCP 
 //   Ebar^n  = dJ/dE^n + Ebar^{n+1} + r_E^lin(mu_E^{n+1}, -mu eps mu_B^n)  [= ... - (1/eps) S mu_E - C^T mu_B]
 //   mu_E^n  = dt M_E^{-1} Ebar^n
 //   dJ/dp_{n-1} = -(1/eps) F^T mu_E^n
-// r^lin is the residual with zero control and zero source (explicitLinearResidual, which evaluates it at
-// scaled arguments so the source does not swamp the tiny adjoint vectors).
-// Requires constant eps and mu, no Neumann (ABC) condition on B, and the EM-energy objective.
+// r^lin is the residual with zero control and zero source (explicitLinearResidual, which holds
+// src_gate at 0 while it evaluates the residual).
+// Requires constant eps and mu, no Neumann (ABC) condition on B, the EM-energy objective, and a deck
+// that multiplies by src_gate every term independent of (E, B, p), such as sources and nonzero boundary
+// data: a term left out stays in r^lin.
 //
 // Hessian-vector products (incrementalAdjointModel): the scheme is affine in (E, B, p) and J is a
 // homogeneous quadratic in (E, B), so H v = -(1/eps) F^T mu_E with the same sweep driven by

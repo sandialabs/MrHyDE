@@ -335,9 +335,11 @@ public:
   void zeroExplicitFixedDOFs(const size_t & set, vector_RCP & vec);
 
   /**
-   * @brief Linear part of the explicit residual of a set: res = r(x,y) - r(0,0), where
-   *        r = -R is what assembleRes returns, x is the state of set 0, y the state of set 1,
-   *        the discretized parameters are zero and the time derivative of the set is zero.
+   * @brief Linear part of the explicit residual of a set: res = r(x,y,p) with the physical source
+   *        switched off (src_gate = 0, restored afterwards), where r = -R is what assembleRes
+   *        returns, x is the state of set 0, y the state of set 1, and the time derivative of the
+   *        set is zero. Requires the deck to declare src_gate and multiply by it every term that
+   *        does not depend on (x,y,p), such as sources and nonzero boundary data.
    * @param[in] set Physics set index
    * @param[in] x_over State of set 0 (overlapped)
    * @param[in] y_over State of set 1 (overlapped)
