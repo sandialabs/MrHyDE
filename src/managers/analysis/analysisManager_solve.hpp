@@ -186,6 +186,23 @@ static void runAlgebraicHvChecks(Teuchos::ParameterList & ROLsettings,
 }
 
 // ========================================================================================
+// Rank 0, verbosity 5: which Hessian MrHyDE_Objective::hessVec applies.
+// ========================================================================================
+
+static void reportHessianPath(Teuchos::ParameterList & ROLsettings, const bool exact, const int verbosity,
+                              const int rank) {
+  if (rank != 0 || verbosity < 5) {
+    return;
+  }
+  const bool secant = ROLsettings.isSublist("General") && ROLsettings.sublist("General").isSublist("Secant") &&
+                      ROLsettings.sublist("General").sublist("Secant").isParameter("Use as Hessian") &&
+                      ROLsettings.sublist("General").sublist("Secant").get<bool>("Use as Hessian");
+  cout << "[HESSIAN] " << (exact ? "exact: tangent sweeps with src_gate = 0"
+                                 : "finite differences of the gradient (no src_gate parameter)")
+       << (secant ? " (secant model; hessVec unused)" : "") << endl;
+}
+
+// ========================================================================================
 // Shared FD / hessVec / secant checks for ROLSolve and ROL2Solve.
 // ========================================================================================
 
@@ -723,6 +740,8 @@ void AnalysisManager::ROLSolve()
     // std::cout << "Finished generating data for inversion " << std::endl;
   }
 
+  reportHessianPath(ROLsettings, params_->isParameter("src_gate"), verbosity_, comm_->getRank());
+
   // Comparing a gradient/Hessian with finite difference approximation
   if (ROLsettings.sublist("General").get("Do grad+hessvec check", true))
   {
@@ -914,6 +933,8 @@ void AnalysisManager::ROL2Solve()
     postproc_->compute_objective = true;
     // std::cout << "Finished generating data for inversion " << std::endl;
   }
+
+  reportHessianPath(ROLsettings, params_->isParameter("src_gate"), verbosity_, comm_->getRank());
 
   // diagnostic flags
   const bool do_mag_check = ROLsettings.sublist("General").get<bool>("Do magnitude check", false);

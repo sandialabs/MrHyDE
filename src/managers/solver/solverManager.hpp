@@ -405,6 +405,7 @@ public:
   bool allowBacktracking;        // Allow Newton backtracking
   bool store_vectors;            // Store iteration histories
   bool use_param_mass;           // Use parameter mass matrix
+  bool src_gate_used = false;    // An input expression uses src_gate; checked on the first tangent sweep
   ParamRieszConfig param_riesz;  // metric config; see param_riesz/ParamRieszConfig.hpp
   bool print_mass;           // print mass matrix and lumped mass
   
