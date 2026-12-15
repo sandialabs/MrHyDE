@@ -17,22 +17,30 @@ namespace {
     BoolFlagGuard & operator=(const BoolFlagGuard &) = delete;
   };
 
-  // RAII: set scalar param to 0 on entry, 1 on exit (including throw).
-  // sacadoizeParams pushes paramvals into the workset View; setParam alone does not.
+  // RAII: set a scalar param to 0 on entry and restore the value it had on exit (including throw),
+  // so a guard opened while the param is already 0 leaves it at 0. quiet: no "Updated Params" lines.
+  // With dynamic scalar params, getParam and setParam act on the slice of the current time index
+  // only; a guard held while the time index moves restores its saved value into the later slice.
+  // setParam changes paramvals only. sacadoizeParams copies them into the device views of every time
+  // slice, and updateDynamicParams copies the current slice into the view the assembly reads, so the
+  // new value takes effect at once, not only after the next time step selects its slice.
   template<class ParamsPtr>
   struct ScalarParamGuard {
     ParamsPtr & params_;
     string name_;
-    ScalarParamGuard(ParamsPtr & p, const string & name)
-      : params_(p), name_(name) {
-      vector<ScalarT> off = {0.0};
-      params_->setParam(off, name_);
+    bool print_;
+    vector<ScalarT> saved_;
+    ScalarParamGuard(ParamsPtr & p, const string & name, const bool & quiet = false)
+      : params_(p), name_(name), print_(!quiet), saved_(p->getParam(name)) {
+      vector<ScalarT> off(saved_.size(), 0.0);
+      params_->setParam(off, name_, print_);
       params_->sacadoizeParams(false);
+      params_->updateDynamicParams(params_->dynamic_timeindex);
     }
     ~ScalarParamGuard() {
-      vector<ScalarT> on = {1.0};
-      params_->setParam(on, name_);
+      params_->setParam(saved_, name_, print_);
       params_->sacadoizeParams(false);
+      params_->updateDynamicParams(params_->dynamic_timeindex);
     }
     ScalarParamGuard(const ScalarParamGuard &) = delete;
     ScalarParamGuard & operator=(const ScalarParamGuard &) = delete;

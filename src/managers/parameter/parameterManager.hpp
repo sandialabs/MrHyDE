@@ -137,8 +137,11 @@ namespace MrHyDE {
     /** @brief Update parameters by name string type. */
     void updateParams(const std::vector<ScalarT> & newparams, const std::string & stype);
 
-    /** @brief Set specific parameter values by parameter name. */
-    void setParam(const std::vector<ScalarT> & newparams, const std::string & name);
+    /** @brief Set specific parameter values by parameter name (print: report old and new values at verbosity > 0). */
+    void setParam(const std::vector<ScalarT> & newparams, const std::string & name, const bool & print = true);
+
+    /** @brief Current values of a parameter, by name (empty if there is no such parameter). */
+    std::vector<ScalarT> getParam(const std::string & name);
 
     /** @brief Returns parameter arrays (active, inactive, stochastic...). */
     std::vector<Teuchos::RCP<std::vector<ScalarT> > > getParams(const int & type);

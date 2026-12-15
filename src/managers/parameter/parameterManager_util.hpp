@@ -99,7 +99,7 @@ void ParameterManager<Node>::setInitialParams() {
 // ========================================================================================
 
 template<class Node>
-void ParameterManager<Node>::setParam(const vector<ScalarT> & newparams, const std::string & name) {
+void ParameterManager<Node>::setParam(const vector<ScalarT> & newparams, const std::string & name, const bool & print) {
   size_t pprog = 0;
   // perhaps add a check that the size of newparams equals the number of parameters of the
   // requested type
@@ -113,7 +113,7 @@ void ParameterManager<Node>::setParam(const vector<ScalarT> & newparams, const s
     for (size_t i=0; i<paramvals[index].size(); i++) {
       if (paramnames[i] == name) {
         for (size_t j=0; j<paramvals[index][i].size(); j++) {
-          if (Comm->getRank() == 0 && verbosity > 0) {
+          if (print && Comm->getRank() == 0 && verbosity > 0) {
             cout << "Updated Params: " << paramvals[index][i][j] << " (old value)   " << newparams[pprog] << " (new value)" << endl;
           }
           paramvals[index][i][j] = newparams[pprog];
@@ -122,7 +122,27 @@ void ParameterManager<Node>::setParam(const vector<ScalarT> & newparams, const s
       }
     }
   }
-  
+
+}
+
+// ========================================================================================
+// ========================================================================================
+
+template<class Node>
+vector<ScalarT> ParameterManager<Node>::getParam(const std::string & name) {
+  vector<ScalarT> vals;
+  int index = 0;
+  if (have_dynamic_scalar) {
+    index = dynamic_timeindex;
+  }
+  if (paramvals.size() > index) {
+    for (size_t i=0; i<paramvals[index].size(); i++) {
+      if (paramnames[i] == name) {
+        vals.insert(vals.end(), paramvals[index][i].begin(), paramvals[index][i].end());
+      }
+    }
+  }
+  return vals;
 }
 
 // ========================================================================================
