@@ -5,6 +5,7 @@ from __future__ import print_function
 import optparse
 import subprocess as sp
 import sys, os, shutil
+import signal
 import struct
 
 exec_sh = None
@@ -46,6 +47,34 @@ def syscmd(cmd, status=0, logfile=None, verbose=False, ignore_status=False):
       sys.exit(status)
 
   return status
+
+RUN_TIMEOUT = 124   # run()'s status for a command it killed at its timeout, as GNU timeout returns
+
+def run(cmd, timeout=None):
+  """Run a shell command and return its exit status, or RUN_TIMEOUT after timeout seconds."""
+  print('---> ' + cmd)
+  sys.stdout.flush()
+  # A process group of its own for the shell and mpiexec; no stdin to forward
+  p = sp.Popen(cmd, shell=True, executable=exec_sh, stdin=sp.DEVNULL, start_new_session=True)
+  try:
+    return p.wait(timeout=timeout)
+  except BaseException as e:   # the timeout, or Ctrl-C: kill the whole job, not only the shell
+    # mpiexec passes SIGTERM on to its ranks, which sit in process groups of their own; SIGKILL if it hangs
+    for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, None)):
+      try:
+        os.killpg(p.pid, sig)
+      except OSError:   # the group exited first
+        break
+      try:
+        p.wait(timeout=grace)
+        break
+      except sp.TimeoutExpired:
+        pass
+    p.wait()
+    if not isinstance(e, sp.TimeoutExpired):
+      raise
+  print('  ==> killed after %g s' % timeout)
+  return RUN_TIMEOUT
 
 # ==============================================================================
 class mrhyde_test_support:
@@ -429,3 +458,11 @@ def pred_contains(needle, description=None):
     return ok, 'contains %r ? -> %s' % (needle if description is None else description,
                                         'yes' if ok else 'no')
   return _p
+
+def expect_error(log_path, text):
+  """True when the log at log_path holds text, the message a run had to stop with."""
+  try:
+    with open(log_path, errors='replace') as f:
+      return text in f.read()
+  except (OSError, IOError):
+    return False
