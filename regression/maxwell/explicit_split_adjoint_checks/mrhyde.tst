@@ -17,10 +17,12 @@ def sh(cmd):
 desc = ''' AD-free adjoint of the fully explicit E/B split (3D Maxwell, 9-block z-slab on
 4 ranks, HCURL control in two blocks, absorbing sigma at both ends, EM-energy objective
 plus L2 and curl regularization, 25 steps; a current pulse in the middle block, multiplied
-by src_gate). Three decks:
+by src_gate). Four decks:
   flag         explicit split second order: true, PEC z ends
   fwe_pec      first-order split, PEC z ends
   fwe_natural  first-order split, no Dirichlet condition
+  fwe_pec_rows fwe_pec with the control on the regularized blocks' rows only; its
+               riesz.mm must have fewer control rows than parameter rows
 Each must pass, at round-off:
   [GRAD-CHECK] (central differences)       best rel_err <= 1e-8 at a step h > 0
   [HV-ZERO]                                || H*0 || == 0
@@ -31,7 +33,7 @@ Each must pass, at round-off:
   forward E step lines                     |dE| > 0, also at zero control (the source is on)
   [EXPLICIT-SRC-GATE]                      printed once: with src_gate = 0 the residual at
                                            zero state and control vanished at every step
-A fourth deck, guard_srcgate, is fwe_pec with the source not multiplied by src_gate; it
+A fifth deck, guard_srcgate, is fwe_pec with the source not multiplied by src_gate; it
 must stop with the message of that check.
 The objective is quadratic in the control, so the secant identity checks hessVec
 exactly; the finite-difference Hessian-vector table and the Hessian symmetry check are
@@ -109,7 +111,8 @@ def bar(text):
   info['operator worst'] = worst
   return fails, info
 
-for name in ('flag', 'fwe_pec', 'fwe_natural'):
+sh('rm -f riesz.mm')
+for name in ('flag', 'fwe_pec', 'fwe_natural', 'fwe_pec_rows'):
   log = 'mrhyde_%s.log' % name
   rc = sh('mpiexec -n 4 ../../mrhyde input_%s.yaml > %s 2>&1' % (name, log))
   fails, info = bar(open(log, errors='replace').read())
@@ -123,6 +126,14 @@ for name in ('flag', 'fwe_pec', 'fwe_natural'):
   if fails:
     status += 1
 
+rows = [l.split() for l in open('riesz.mm').read().splitlines() if l and not l.startswith('%')] if os.path.exists('riesz.mm') else []
+ndim = int(rows[0][0]) if rows else 0
+nctrl = sum(1 for r in rows[1:] if r[0] == r[1] and float(r[2]) != 0.0)
+ok = 0 < nctrl < ndim
+print('%s  fwe_pec_rows control rows: %d of %d' % ('pass' if ok else 'FAIL', nctrl, ndim))
+if not ok:
+  status += 1
+
 msg = 'with src_gate = 0 the residual of physics set Eeqn at zero state and control is not zero'
 rc = sh('mpiexec -n 4 ../../mrhyde input_guard_srcgate.yaml > mrhyde_guard_srcgate.log 2>&1')
 text = open('mrhyde_guard_srcgate.log', errors='replace').read()
@@ -132,7 +143,7 @@ if not ok:
   status += 1
 
 if its.opts.clean and not status:
-  status += its.call('rm -f mrhyde_*.log')
+  status += its.call('rm -f mrhyde_*.log riesz.mm')
 
 # ==============================================================================
 if status == 0: print('Success.')

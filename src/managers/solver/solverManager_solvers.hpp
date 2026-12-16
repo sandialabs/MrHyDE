@@ -1796,10 +1796,12 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
       postproc->computeControlTranspose(muE_over, -1.0/eps, sens);
       auto disc_grad = gradient.getField();
       vector_RCP curr_grad = gradient.haveDynamicField() ? disc_grad[n-1]->getVector() : disc_grad[0]->getVector();
-      curr_grad->update(1.0, *sens, 1.0);
+      params->toControl(*sens, *curr_grad, true);
       params->updateDynamicParams(n-1);
       vector_RCP p_slot = params->getDiscretizedParamsOver();
-      postproc->addRegularizationGradParam(p_slot, deltat, curr_grad);
+      sens->putScalar(0.0);
+      postproc->addRegularizationGradParam(p_slot, deltat, sens);
+      params->toControl(*sens, *curr_grad, true);
     }
 
     std::swap(Ebar, Ebar_next);
@@ -1863,7 +1865,8 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
       dp_over->putScalar(0.0);
       dp_over->doImport(*dp, *(linalg->param_importer), Tpetra::INSERT);
       vector_RCP gk = gradient.haveDynamicField() ? disc_grad[n]->getVector() : disc_grad[0]->getVector();
-      ScalarT gterm = dotp(gk, dp);
+      vector_RCP dpc = params->toControl(dp);
+      ScalarT gterm = dotp(gk, dpc);
       gdp += gterm;
       gdpabs += std::abs(gterm);
 
