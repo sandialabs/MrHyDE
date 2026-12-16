@@ -216,6 +216,8 @@ public:
   
   void startSweep(const bool adjoint);
   
+  void endSweep();
+
   /**
    * @brief Reset Jacobian-related data for all physics sets.
    */
@@ -683,7 +685,6 @@ public:
   
   // Linear solvers and preconditioner settings
   int maxLinearIters;                                         //!< Maximum number of solver iterations.
-  int maxKrylovVectors;                                       //!< Maximum number of Krylov vectors (restarts).
   string belos_residual_scaling;                              //!< Belos residual scaling setting.
   ScalarT linearTOL;                                          //!< Solver tolerance for linear solves.
   bool doCondEst;                                             //!< Whether to compute condition number estimates.

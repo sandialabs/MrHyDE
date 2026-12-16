@@ -25,4 +25,8 @@ mrhyde
 !sandbox/**/*.xml
 regression/**/mrhyde.results
 regression/**/*filtered
+regression/**/v.field.*.mm
+regression/optimization/control_*/*.mm
+regression/optimization/control_*/*.field*/
+regression/optimization/control_rows/hess_exact*
 regression/TEST-package.xml

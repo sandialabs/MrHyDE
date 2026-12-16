@@ -1,0 +1,28 @@
+%YAML 1.1
+---
+ANONYMOUS:
+  Mesh input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Physics input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Discretization input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Parameters input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Functions input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Solver input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Analysis input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Postprocess input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Mesh:
+    Xprocs: 2
+    Zprocs: 1
+  Parameters:
+    ctrl_current:
+      initial_value: 1.0e-2
+  Analysis:
+    analysis type: forward+adjoint
+    read parameters from file: true
+    parameter recovery file: piv
+    write parameters to file: true
+    parameter storage file: pivbin
+    parameter storage format: binary
+  Postprocess:
+    write objective to file: true
+    objective storage file: obj_iv_conv
+...

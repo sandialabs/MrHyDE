@@ -22,6 +22,8 @@
 #include "linearAlgebraInterface.hpp"
 #include "block_prec/CrsFilter.hpp"
 #include "param_riesz/ParamRieszConfig.hpp"
+#include "param_riesz/MrHyDE_ParamRieszExact.hpp"
+#include "param_riesz/MrHyDE_ParamRieszIterative.hpp"
 #include "MrHyDE_Debugger.hpp"
 
 // For auxiliary-space setup on HCURL block.
@@ -40,6 +42,21 @@ struct AuxiliaryBasisSpec {
   std::string hgrad_name, hcurl_name;
   int hgrad_order = 1, hcurl_order = 1;
   bool p_multigrid = false;
+  bool periodic_nullspace = true;   // 'periodic edge nullspace' in the split
+};
+
+// unreached counts owned D0 rows that no owned element touches.
+template<class Node>
+struct EdgeNullspace {
+  Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > nullspace;
+  GO unreached = 0;
+};
+
+// Optional side outputs of SolverManager::buildEdgeNullspace.
+template<class Node>
+struct EdgeNullspaceOutputs {
+  std::map<GO, std::vector<double> > * dof_coords = nullptr;                  // each DOF's lowest-sum periodic image
+  typename RefMaxwellData<Node>::LA_CoordMultiVector * row_coords = nullptr;  // reached rows take their mean DOF coordinate
 };
 
 /**
@@ -96,9 +113,11 @@ public:
    */
   void setupDiscretizedParamMass();
   vector<bool> resolveParamRieszMetric();
-  void completeParamRieszDiagonal(matrix_RCP & riesz, vector_RCP & diag);
-  // The metric's Krylov solve on the rows the assembly reached, the nonzeros of assembled_diag.
-  Teuchos::RCP<MrHyDE_ParamRiesz> buildIterativeParamRiesz(const vector_RCP & assembled_diag);
+  // P on the rows the metric reaches; when those are not every row, the control moves to them.
+  // False when the analysis type never applies the metric, which is then not built.
+  bool restrictParamMetric(matrix_RCP & P);
+  // The metric's Krylov solve on the rows of P.
+  Teuchos::RCP<MrHyDE_ParamRiesz> buildIterativeParamRiesz(const matrix_RCP & P);
   // D0 from nodes to parameter edges, nodal coordinates, and the constant fields as edge vectors.
   void buildParamGradient(matrix_RCP & D0,
                           Teuchos::RCP<Tpetra::MultiVector<typename Teuchos::ScalarTraits<ScalarT>::coordinateType,LO,GO,Node> > & coords,
@@ -161,14 +180,22 @@ public:
                           const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
                           const std::vector<Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > > & blockMaps);
   // Build nodal coordinates, lumped nodal mass, and the edge coordinates.
-  void buildAuxiliaryNodalData(const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
+  void buildAuxiliaryNodalData(const size_t & set,
+                               const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
                                const AuxiliaryBasisSpec & bases,
                                const Teuchos::RCP<panzer::DOFManager> & hgrad_dof,
                                const std::vector<Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > > & blockMaps,
                                const size_t edgeBlock);
-  // Coordinates and lumped mass of the H(grad) DOFs on nodal_map; returns GID to coordinates.
-  std::map<GO, std::vector<double> >
-  computeAuxiliaryNodalData(const Teuchos::RCP<panzer::DOFManager> & hgrad_dof,
+  // Constant fields on D0's rows from element-local coordinates; edgeGids(block, elem, gids) gives D0-row GIDs.
+  template<class EdgeGids>
+  EdgeNullspace<Node> buildEdgeNullspace(const matrix_RCP & D0,
+                                         const Teuchos::RCP<panzer::DOFManager> & hgrad_dof,
+                                         const std::string & hgrad_name,
+                                         const int hgrad_order,
+                                         const EdgeGids & edgeGids,
+                                         const EdgeNullspaceOutputs<Node> & out);
+  // Coordinates and lumped mass of the H(grad) DOFs on nodal_map.
+  void computeAuxiliaryNodalData(const Teuchos::RCP<panzer::DOFManager> & hgrad_dof,
                             const std::string & hgrad_name,
                             const int hgrad_order,
                             const Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > & nodal_map,
@@ -275,9 +302,6 @@ public:
   
   /** @brief Project solution into Dirichlet-constrained space */
   void projectDirichlet(const size_t & set);
-  
-  /** @brief Generate initial parameter vector */
-  vector_RCP setInitialParams();
   
   /** @brief Generate initial solution vector(s) */
   vector<vector_RCP> setInitial();
@@ -412,6 +436,7 @@ public:
   bool allowBacktracking;        // Allow Newton backtracking
   bool store_vectors;            // Store iteration histories
   bool use_param_mass;           // Use parameter mass matrix
+  bool src_gate_used = false;    // An input expression uses src_gate; checked on the first tangent sweep
   ParamRieszConfig param_riesz;  // metric config; see param_riesz/ParamRieszConfig.hpp
   bool print_mass;           // print mass matrix and lumped mass
   

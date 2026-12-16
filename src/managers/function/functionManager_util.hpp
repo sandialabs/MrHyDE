@@ -55,3 +55,48 @@ bool FunctionManager<EvalT>::hasFunction(const std::string & fname, const std::s
   }
   return false;
 }
+
+//////////////////////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////
+
+template<class EvalT>
+bool FunctionManager<EvalT>::readsAny(const std::string & fname, const std::string & location,
+                                     const std::vector<std::string> & names) {
+  for (size_t k=0; k<forests_.size(); k++) {
+    if (forests_[k].location_ == location) {
+      for (size_t t=0; t<forests_[k].trees_.size(); t++) {
+        if (forests_[k].trees_[t].name_ == fname) {
+          if (!forests_[k].trees_[t].branches_[0].is_decomposed_) {
+            this->decomposeFunctions();
+          }
+          return this->readsAny(k, t, names);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+//////////////////////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////
+
+template<class EvalT>
+bool FunctionManager<EvalT>::readsAny(const size_t & findex, const size_t & tindex,
+                                     const std::vector<std::string> & names) {
+  for (size_t b=0; b<forests_[findex].trees_[tindex].branches_.size(); b++) {
+    const Branch<EvalT> & branch = forests_[findex].trees_[tindex].branches_[b];
+    if (branch.is_func_) {
+      if (this->readsAny(findex, branch.func_index_, names)) {
+        return true;
+      }
+    }
+    else {
+      for (size_t n=0; n<names.size(); n++) {
+        if (branch.expression_.find(names[n]) != std::string::npos) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}

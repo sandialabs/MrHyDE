@@ -12,6 +12,7 @@
 #include "trilinos.hpp"
 #include "preferences.hpp"
 #include "block_prec/ParamUtils.hpp"
+#include "block_prec/InnerKrylov.hpp"
 #include "block_prec/InverseLibraryOps.hpp"
 
 // Belos
@@ -35,6 +36,8 @@
 
 namespace MrHyDE {
 
+namespace block_prec { template<class Node> class ScaledOperator; }
+
 // Schur and block-triangular options.
 // Overview at the top of linearAlgebraInterface_blockprec.hpp.
 struct SchurConfig {
@@ -45,6 +48,7 @@ struct SchurConfig {
   std::string triangle;             // auto, upper, lower
   bool diagonal_prec_use_lumped;    // 'diag use lumped diagonal', the Diagonal split inverse
   ScalarT mass_scale;               // multiplies M_p in the 'mass' Schur variant
+  bool split_residual_scaling[2];   // 'split residual scaling' per sweep kind (block_prec/SplitScaling.hpp)
 };
 
 // Auxiliary operators for the H(curl) preconditioners, built once per set by
@@ -61,6 +65,7 @@ struct RefMaxwellData {
   Teuchos::RCP<LA_CrsMatrix> M1_matrix;
   Teuchos::RCP<LA_CoordMultiVector> nodal_coords;
   Teuchos::RCP<LA_MultiVector> nodal_lumped_mass;
+  Teuchos::RCP<LA_MultiVector> edge_nullspace;
 
   ScalarT schur_addon_beta = 0.0;
   bool schur_addon_beta_valid = false;
@@ -112,6 +117,7 @@ struct FieldSplit {
   Teuchos::RCP<MueLu::RefMaxwell<ScalarT,LO,GO,Node> > refmaxwell_prec;
   Teuchos::RCP<MueLu::Maxwell1<ScalarT,LO,GO,Node> > maxwell1_prec;
   ScalarT addon_beta_built = 0.0;     // beta baked into refmaxwell_prec
+  Teuchos::RCP<Xpetra::MultiVector<ScalarT,LO,GO,Node> > edge_nullspace;   // RefMaxwellData's, Dirichlet rows zeroed
 };
 
 // Monolithic AMG only.
@@ -190,20 +196,55 @@ public:
     belos_solver_mgr = Teuchos::null;
     belos_problem = Teuchos::null;
     inverse_library = Teuchos::null;
+    split_scaling = SplitScaling();
     jacobian_rebuilt_this_step = true;
   }
+
+  // reset() plus the direct solver, for a context that never solves again.
+  void release() {
+    reset();
+    amesos_solver = Teuchos::null;
+    have_symb_factor = false;
+    kept[0] = kept[1] = KeptSweep();
+  }
   
-  // With 'reuse Jacobian across sweeps', restore the Jacobian kept for this sweep's kind.
+  // With 'reuse Jacobian across sweeps', restore the Jacobian and preconditioner kept for this sweep's kind.
   void setSweepKind(const bool adjoint) {
     sweep_kind = adjoint ? 1 : 0;
-    if (reuse_across_sweeps && use_direct && !kept_matrix[sweep_kind].is_null()) {
-      matrix = kept_matrix[sweep_kind];
+    const KeptSweep & k = kept[sweep_kind];
+    if (reuse_across_sweeps && !k.matrix.is_null()) {
+      matrix = k.matrix;
       have_matrix = true;
+      prec = k.prec;
+      prec_dd = k.prec_dd;
+      prec_block = k.prec_block;
+      have_preconditioner = !prec.is_null() || !prec_dd.is_null() || !prec_block.is_null();
+    }
+  }
+
+  // An iterative solve checks the kept Jacobian's scale and keeps the preconditioner built against it.
+  void keepSweep() {
+    // Only state contexts keep a Jacobian per sweep kind; the L2 and parameter contexts read the flag too.
+    KeptSweep & k = kept[sweep_kind];
+    if (!reuse_across_sweeps || k.matrix.is_null()) {
+      return;
+    }
+    k.checkScale(stage_alpha_u * operator_dt, jacobian_rebuilt_this_step);
+    k.prec = prec;
+    k.prec_dd = prec_dd;
+    k.prec_block = prec_block;
+  }
+
+  // Passes 'Amesos2 Settings' to a newly created Amesos2 solver, which validates it.
+  void setAmesosParameters(Amesos2::Solver<LA_CrsMatrix,LA_MultiVector> & solver) const {
+    if (!amesos_params.is_null()) {
+      solver.setParameters(amesos_params);
     }
   }
 
   // Parsed deck
   string amesos_type;                 // KLU2, SuperLU, ...
+  Teuchos::RCP<Teuchos::ParameterList> amesos_params;  // 'Amesos2 Settings', e.g. {KLU2: {DebugLevel: 1}}
   string belos_type;                  // Block GMRES, BiCGStab, GCRODR, ...
   bool flexible_gmres = false;        // gates the inner-Krylov wraps
   string prec_type;                   // AMG, Ifpack2, domain decomposition, block diagonal/triangular
@@ -212,7 +253,7 @@ public:
   bool right_preconditioner;
   string preconditioner_reuse_type;   // none, update, full
   bool reuse_matrix;
-  bool reuse_across_sweeps = false;   // freeze fwd/adjoint factorizations; needs 'reuse Jacobian', constant operator
+  bool reuse_across_sweeps = false;   // freeze fwd/adjoint Jacobians with their factorizations or preconditioners; needs 'reuse Jacobian', constant operator
   ScalarT stage_alpha_u = 1.0;        // DIRK spatial-term scaling a_ss/b_s
   ScalarT operator_dt = 0.0;          // dt divided by the leading BDF weight, for the reuse-across-sweeps scale check
 
@@ -259,13 +300,39 @@ public:
 
   Teuchos::RCP<Amesos2::Solver<LA_CrsMatrix,LA_MultiVector> > amesos_solver;
 
+  // block_prec::maybeScaleSplits refills these on every solve.
+  struct SplitScaling {
+    Teuchos::RCP<Tpetra::Vector<ScalarT,LO,GO,Node> > d, dinv;
+    Teuchos::RCP<LA_MultiVector> rhs;
+    Teuchos::RCP<block_prec::ScaledOperator<Node> > op, prec;
+  } split_scaling;
+
+  // What 'reuse Jacobian across sweeps' keeps for one sweep kind.
+  struct KeptSweep {
+    matrix_RCP matrix;
+    Teuchos::RCP<Amesos2::Solver<LA_CrsMatrix,LA_MultiVector> > amesos;
+    Teuchos::RCP<MueLu::TpetraOperator<ScalarT, LO, GO, Node> > prec;
+    Teuchos::RCP<Ifpack2::Preconditioner<ScalarT, LO, GO, Node> > prec_dd;
+    Teuchos::RCP<Tpetra::Operator<ScalarT,LO,GO,Node> > prec_block;
+    ScalarT scale = 0.0;   // stage_alpha_u*operator_dt the slot was built at
+
+    void checkScale(const ScalarT s, const bool rebuilt) {
+      if (rebuilt) {
+        scale = s;
+        return;
+      }
+      TEUCHOS_TEST_FOR_EXCEPTION(s != scale, std::runtime_error,
+        "reuse Jacobian across sweeps: the kept Jacobian was built at (stage weight * dt"
+        " / leading BDF weight) = " << scale << " but this solve needs " << s
+        << "; it is valid only for a constant operator (linear, single-stage, fixed dt, one BDF"
+        " order throughout).");
+    }
+  };
   // Index 0 forward, 1 adjoint; filled only with 'reuse Jacobian across sweeps'.
   int sweep_kind = 0;
-  matrix_RCP kept_matrix[2];
-  Teuchos::RCP<Amesos2::Solver<LA_CrsMatrix,LA_MultiVector> > kept_amesos[2];
-  // Operator scale (stage_alpha_u*operator_dt) each kept slot was factored at; a change means the
-  // frozen factorization is stale (variable dt, a multi-stage method or a BDF order switch).
-  ScalarT kept_scale[2] = {0.0, 0.0};
+  KeptSweep kept[2];
+  // Not cleared by reset(), so sweep numbers and history files last the whole run.
+  Teuchos::RCP<block_prec::InnerKrylovLog> inner_krylov_log = Teuchos::rcp(new block_prec::InnerKrylovLog());
   Teuchos::RCP<MueLu::TpetraOperator<ScalarT, LO, GO, Node> > prec;      // monolithic AMG
   Teuchos::RCP<Ifpack2::Preconditioner<ScalarT, LO, GO, Node> > prec_dd; // domain decomposition
   Teuchos::RCP<Tpetra::Operator<ScalarT,LO,GO,Node> > prec_block;        // block diagonal/triangular
@@ -333,6 +400,11 @@ private:
 
   void parseBelosAndAmesosSettings(Teuchos::ParameterList & settings) {
     amesos_type = settings.get<string>("Amesos solver","KLU2");
+    if (settings.isSublist("Amesos2 Settings")) {
+      // Amesos2 ignores a list not named "Amesos2".
+      amesos_params = Teuchos::rcp(new Teuchos::ParameterList("Amesos2"));
+      amesos_params->setParameters(settings.sublist("Amesos2 Settings"));
+    }
     belos_type = settings.get<string>("Belos solver","Block GMRES");
     // Accept "Flexible Gmres" at top level or inside "Belos Settings".
     bool topFlex = settings.isType<bool>("Flexible Gmres") && settings.get<bool>("Flexible Gmres");
@@ -571,6 +643,8 @@ private:
     reuse_matrix = settings.get<bool>("reuse Jacobian",false);
     // Asserts the operator depends on neither the control nor the state; leave it off otherwise.
     reuse_across_sweeps = settings.get<bool>("reuse Jacobian across sweeps",false);
+    TEUCHOS_TEST_FOR_EXCEPTION(reuse_across_sweeps && !reuse_matrix, std::runtime_error,
+      "'reuse Jacobian across sweeps' needs 'reuse Jacobian: true'.");
     schur.approximation_type = "base";
     schur.mass_scale = 1.0;
     schur.damping = Teuchos::ScalarTraits<ScalarT>::one();
@@ -578,6 +652,7 @@ private:
     schur.correction_use_absolute_weight = false;
     schur.triangle = "auto";
     schur.diagonal_prec_use_lumped = false;
+    schur.split_residual_scaling[0] = schur.split_residual_scaling[1] = false;
   }
 
   void parsePreconditionerSublist() {
@@ -606,6 +681,7 @@ private:
       schur.approximation_type =
         block_prec::canonicalSchurApproximationType(scheme_sublist.get<string>("approximation type"));
     }
+    const bool exactCurl = block_prec::parseSchurVariant(schur.approximation_type) == block_prec::SchurVariant::ExactCurl;
     schur.mass_scale = block_prec::scalarParam(scheme_sublist, "mass scale", schur.mass_scale);
     if (scheme_sublist.isParameter("diag use lumped pivot diagonal")) {
       schur.correction_use_lumped_weight =
@@ -619,6 +695,19 @@ private:
       schur.triangle = block_prec::canonicalSchurTriangle(scheme_sublist.get<string>("triangle"));
     }
     schur.damping = block_prec::scalarParam(scheme_sublist, "damping", schur.damping);
+    if (scheme_sublist.isParameter("split residual scaling")) {
+      const bool on = scheme_sublist.get<bool>("split residual scaling");
+      TEUCHOS_TEST_FOR_EXCEPTION(on && prec_type != "block triangular", std::runtime_error,
+        "'split residual scaling' needs 'preconditioner type: block triangular'.");
+      TEUCHOS_TEST_FOR_EXCEPTION(on && !right_preconditioner, std::runtime_error,
+        "'split residual scaling' needs right preconditioning.");
+      schur.split_residual_scaling[0] = schur.split_residual_scaling[1] = on;
+    }
+    else {
+      // exact-curl cancels the coupling block, so in an adjoint sweep the whole-vector residual test
+      // cannot see the target split's rows unless each split is scaled to its own RHS.
+      schur.split_residual_scaling[1] = prec_type == "block triangular" && right_preconditioner && exactCurl;
+    }
     if (block_prec::parseSchurVariant(schur.approximation_type) ==
         block_prec::SchurVariant::ExactCurl) {
       TEUCHOS_TEST_FOR_EXCEPTION(splits.size() != 2 || !split_groups.empty(), std::runtime_error,
@@ -628,6 +717,9 @@ private:
         schur.damping != Teuchos::ScalarTraits<ScalarT>::one(), std::runtime_error,
         "'exact-curl' needs the upper triangle (right preconditioning) and damping 1.");
     }
+    TEUCHOS_TEST_FOR_EXCEPTION(block_prec::parseTriangleSide(schur.triangle) == block_prec::TriangleSide::Full &&
+                               !exactCurl, std::runtime_error,
+      "'triangle: full' needs 'approximation type: exact-curl'.");
   }
 
   void initializeRuntimeState() {

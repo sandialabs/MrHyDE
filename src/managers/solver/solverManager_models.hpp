@@ -37,6 +37,26 @@ namespace {
     ScalarParamGuard(const ScalarParamGuard &) = delete;
     ScalarParamGuard & operator=(const ScalarParamGuard &) = delete;
   };
+
+  // True when a string value anywhere in plist names `name` as a whole identifier.
+  bool inputUsesName(const Teuchos::ParameterList & plist, const string & name) {
+    auto ident = [](char c) {
+      return (c>='a'&&c<='z') || (c>='A'&&c<='Z') || (c>='0'&&c<='9') || c=='_';
+    };
+    for (auto it = plist.begin(); it != plist.end(); ++it) {
+      if (plist.isSublist(it->first)) {
+        if (inputUsesName(plist.sublist(it->first), name)) return true;
+      }
+      else if (plist.entry(it).isType<string>()) {
+        const string & s = plist.entry(it).getValue<string>(nullptr);
+        for (size_t p = s.find(name); p != string::npos; p = s.find(name, p + 1)) {
+          const size_t q = p + name.size();
+          if ((p == 0 || !ident(s[p-1])) && (q == s.size() || !ident(s[q]))) return true;
+        }
+      }
+    }
+    return false;
+  }
 }
 
 // ========================================================================================
@@ -82,6 +102,7 @@ void SolverManager<Node>::forwardModel(ScalarT & objective) {
   else {
     // print out an error message
   }
+  linalg->endSweep();
     
   if (postproc->write_optimization_solution) {
     postproc->writeOptimizationSolution(numEvaluations);
@@ -152,6 +173,7 @@ void SolverManager<Node>::adjointModel(MrHyDE_OptVector & gradient) {
     else {
       // print out an error message
     }
+    linalg->endSweep();
     
     is_adjoint = false;
   }
@@ -178,6 +200,13 @@ void SolverManager<Node>::incrementalForwardModel(MrHyDE_OptVector & v) {
   TEUCHOS_TEST_FOR_EXCEPTION(!params->isParameter("src_gate"), std::runtime_error,
     "SolverManager::incrementalForwardModel requires inactive scalar 'src_gate' "
     "(wrap the physical source as src_gate*(...) in Functions).");
+  if (!src_gate_used) {
+    src_gate_used = inputUsesName(*settings, "src_gate");
+    TEUCHOS_TEST_FOR_EXCEPTION(!src_gate_used, std::runtime_error,
+      "Exact Hessian: 'src_gate' is declared under Parameters, but no expression in the input uses it, "
+      "so the tangent sweep keeps the physical source on and Hv is wrong. Write each physical source "
+      "as src_gate*(...) in Functions, or remove 'src_gate' to use ROL's finite-difference Hessian.");
+  }
 
   is_adjoint = false;
   params->sacadoizeParams(false);
@@ -209,6 +238,7 @@ void SolverManager<Node>::incrementalForwardModel(MrHyDE_OptVector & v) {
     MrHyDE_OptVector dummy_gradient;
     this->transientSolver(w, dummy_gradient, initial_time, final_time);
   }
+  linalg->endSweep();
 
   debugger->print("**** Finished SolverManager::incrementalForwardModel");
 
@@ -272,6 +302,7 @@ void SolverManager<Node>::incrementalAdjointModel(MrHyDE_OptVector & hessvec) {
     else if (solver_type == "transient") {
       this->transientSolver(p, hessvec, initial_time, final_time);
     }
+    linalg->endSweep();
 
     is_adjoint = false;
   }
