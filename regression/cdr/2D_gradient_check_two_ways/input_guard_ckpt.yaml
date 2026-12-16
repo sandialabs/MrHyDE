@@ -1,0 +1,18 @@
+%YAML 1.1
+---
+# Guard deck: checkpointing, which a steady-state adjoint cannot use (there are no time steps to
+# recompute); the run must stop at setup.
+ANONYMOUS:
+  Mesh input file: input_simultaneous.yaml
+  Physics input file: input_simultaneous.yaml
+  Discretization input file: input_simultaneous.yaml
+  Parameters input file: input_simultaneous.yaml
+  Functions input file: input_simultaneous.yaml
+  Solver input file: input_simultaneous.yaml
+  Analysis input file: input_simultaneous.yaml
+  Postprocess input file: input_simultaneous.yaml
+  Analysis:
+    forward state recovery type: checkpointing
+    write parameters to file: false
+    write gradient to file: false
+...

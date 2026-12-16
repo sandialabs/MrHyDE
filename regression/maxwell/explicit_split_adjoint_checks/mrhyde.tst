@@ -17,14 +17,28 @@ def sh(cmd):
 desc = ''' AD-free adjoint of the fully explicit E/B split (3D Maxwell, 9-block z-slab on
 4 ranks, HCURL control in two blocks, absorbing sigma at both ends, EM-energy objective
 plus L2 and curl regularization, 25 steps; a current pulse in the middle block, multiplied
-by src_gate). Four decks:
+by src_gate). Nine decks:
   flag         explicit split second order: true, PEC z ends
   fwe_pec      first-order split, PEC z ends
   fwe_natural  first-order split, no Dirichlet condition
   fwe_pec_rows fwe_pec with the control on the regularized blocks' rows only; its
                riesz.mm must have fewer control rows than parameter rows
+  fwe_pec_rows_wide
+               fwe_pec_rows with the regularization also on eblock-0_0_4, where
+               the control does not act
+  fwe_pec_toplevel
+               fwe_pec with permittivity, permeability and the control current at
+               the top level of Functions
+  fwe_pec_p    fwe_pec with the control named p, while eblock-0_0_4's current calls exp;
+               the forward also takes the zero AD derivative of EM Energy in p, since
+               FunctionManager::readsAny matches p inside 'permittivity'
+  fwe_pec_noreg
+               fwe_pec with both regularization weights 0
+  fwe_pec_lumped
+               fwe_pec with 'lump mass: true', which lumps the state mass
 Each must pass, at round-off:
-  [GRAD-CHECK] (central differences)       best rel_err <= 1e-8 at a step h > 0
+  [GRAD-CHECK] (central differences)       best rel_err <= 1e-8 (fwe_pec_noreg: 1e-11)
+                                           at a step h > 0
   [HV-ZERO]                                || H*0 || == 0
   [HV-BILINEARITY], [SECANT-IDENTITY]      relative <= 1e-12
   [HV-RAYLEIGH]                            both > 0
@@ -33,15 +47,22 @@ Each must pass, at round-off:
   forward E step lines                     |dE| > 0, also at zero control (the source is on)
   [EXPLICIT-SRC-GATE]                      printed once: with src_gate = 0 the residual at
                                            zero state and control vanished at every step
-A fifth deck, guard_srcgate, is fwe_pec with the source not multiplied by src_gate; it
-must stop with the message of that check.
+Five guard decks are fwe_pec with one input the explicit adjoint cannot handle; each must
+exit nonzero within 300 s and print its message:
+  guard_srcgate    the source not multiplied by src_gate
+  guard_objective  an integrated-response objective
+  guard_scalar     an active scalar parameter
+  guard_masstol    consistent-mass solves at 'linear TOL: 1.0e-7'
+  guard_rows       a regularizer Riesz map whose blocks leave out the control block
+                   eblock-0_0_5
 The objective is quadratic in the control, so the secant identity checks hessVec
 exactly; the finite-difference Hessian-vector table and the Hessian symmetry check are
 left to the longer version of this test in
 sandbox/testCases/optimization_checks/maxwell/explicit_split_adjoint_checks.
 The state is about 1% of the gradient check's directional derivative (the rest is the
 regularization), so that check resolves the state gradient to about 1e-6; the
-[EXPLICIT-ADJOINT-CHECK] tangent test checks it to 1e-12. '''
+[EXPLICIT-ADJOINT-CHECK] tangent test checks it to 1e-12, and the gradient check of
+fwe_pec_noreg, which sees the state alone, to 1e-11. '''
 
 its = mrhyde_test_support(desc)
 its.opts.verbose = True
@@ -60,7 +81,7 @@ def fl(s):
   except ValueError:
     return float('nan')
 
-def bar(text):
+def bar(text, grad_tol=1e-8):
   fails, info = [], {}
   def one(tag, rx, limit):
     m = re.search(rx, text)
@@ -73,7 +94,7 @@ def bar(text):
       fails.append('%s %.2e > %.0e' % (tag, v, limit))
     return m
   # When every finite-difference value is NaN, the best error stays at its initial 0 with h = 0.
-  m = one('GRAD-CHECK', r'\[GRAD-CHECK\] best rel_err = ' + NUM + r'\s+at h = ' + NUM, 1e-8)
+  m = one('GRAD-CHECK', r'\[GRAD-CHECK\] best rel_err = ' + NUM + r'\s+at h = ' + NUM, grad_tol)
   if m and not fl(m.group(2)) > 0:
     fails.append('GRAD-CHECK at h = %s (no finite difference was finite)' % m.group(2))
   one('HV-ZERO', r'\[HV-ZERO\] \|\| H\*0 \|\| = ' + NUM, 0.0)
@@ -111,11 +132,13 @@ def bar(text):
   info['operator worst'] = worst
   return fails, info
 
+GRAD_TOL = {'fwe_pec_noreg': 1e-11}
 sh('rm -f riesz.mm')
-for name in ('flag', 'fwe_pec', 'fwe_natural', 'fwe_pec_rows'):
+for name in ('flag', 'fwe_pec', 'fwe_natural', 'fwe_pec_rows', 'fwe_pec_rows_wide',
+             'fwe_pec_toplevel', 'fwe_pec_p', 'fwe_pec_noreg', 'fwe_pec_lumped'):
   log = 'mrhyde_%s.log' % name
   rc = sh('mpiexec -n 4 ../../mrhyde input_%s.yaml > %s 2>&1' % (name, log))
-  fails, info = bar(open(log, errors='replace').read())
+  fails, info = bar(open(log, errors='replace').read(), GRAD_TOL.get(name, 1e-8))
   if rc != 0:
     fails.insert(0, 'exit %d' % rc)
   print('%s  %-12s %s' % ('pass' if not fails else 'FAIL', name,
@@ -134,13 +157,23 @@ print('%s  fwe_pec_rows control rows: %d of %d' % ('pass' if ok else 'FAIL', nct
 if not ok:
   status += 1
 
-msg = 'with src_gate = 0 the residual of physics set Eeqn at zero state and control is not zero'
-rc = sh('mpiexec -n 4 ../../mrhyde input_guard_srcgate.yaml > mrhyde_guard_srcgate.log 2>&1')
-text = open('mrhyde_guard_srcgate.log', errors='replace').read()
-ok = rc != 0 and msg in text
-print('%s  guard_srcgate: exit %d, message %s' % ('pass' if ok else 'FAIL', rc, 'found' if msg in text else 'missing'))
-if not ok:
-  status += 1
+GUARDS = [
+  ('guard_srcgate', 'with src_gate = 0 the residual of physics set Eeqn at zero state and control is not zero'),
+  ('guard_objective', "type 'integrated control' (the EM energy) for every objective with a nonzero weight, "
+                      "but 'Ex response' has type 'integrated response'"),
+  ('guard_scalar', 'no active scalar parameters (the sweep gives them no gradient), found 1'),
+  ('guard_masstol', "'Solver: linear TOL' <= 1e-12 for the consistent-mass solves, got 1e-07"),
+  ('guard_rows', "the explicit split adjoint's gradient is nonzero on these other blocks; list them in "
+                 "'Postprocess: Objective functions: RegObj: blocks'"),
+]
+for name, msg in GUARDS:
+  log = 'mrhyde_%s.log' % name
+  rc = run('mpiexec -n 4 ../../mrhyde input_%s.yaml > %s 2>&1' % (name, log), 300)
+  found = expect_error(log, msg)
+  ok = rc not in (0, RUN_TIMEOUT) and found
+  print('%s  %s: exit %d, message %s' % ('pass' if ok else 'FAIL', name, rc, 'found' if found else 'missing'))
+  if not ok:
+    status += 1
 
 if its.opts.clean and not status:
   status += its.call('rm -f mrhyde_*.log riesz.mm')

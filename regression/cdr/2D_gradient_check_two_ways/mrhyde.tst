@@ -55,6 +55,16 @@ status += its.clean_log()
 status += its.call('diff grad_sequential.field.0.mm grad_simultaneous.field.0.mm')
 status += its.call('diff grad_sequential.scalar.0.dat grad_simultaneous.scalar.0.dat')
 
+msg = "'Solver: solver: steady-state': the steady-state adjoint and Hessian read the stored states"
+rc = run('mpiexec -n 1 ../../mrhyde input_guard_ckpt.yaml > mrhyde_guard_ckpt.log 2>&1', 300)
+found = expect_error('mrhyde_guard_ckpt.log', msg)
+ok = rc not in (0, RUN_TIMEOUT) and found
+print('%s  guard_ckpt: exit %d, message %s' % ('pass' if ok else 'FAIL', rc, 'found' if found else 'missing'))
+if ok:
+  its.call('rm -f mrhyde_guard_ckpt.log')
+else:
+  status += 1
+
 its.call('rm -rf *.dat *.mm')
 
 # ------------------------------

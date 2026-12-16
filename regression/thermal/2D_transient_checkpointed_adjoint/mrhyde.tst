@@ -13,7 +13,8 @@ from mrhyde_test_support import *
 
 desc = ''' Revolve checkpointed transient adjoint for the thermal problem.
        Checks that checkpointing gives the same gradient as storing the whole
-       trajectory, at the cost Algorithm 799 predicts, without storing it.
+       trajectory, at the cost Algorithm 799 predicts, without storing it,
+       and that it refuses a forward pass whose time step was cut.
        '''
 
 its = mrhyde_test_support(desc)
@@ -99,6 +100,16 @@ for budget in budgets:
     print('  Failure: %d checkpoints left %s states in full storage, expected 0.'
           % (budget, stored))
     status += 1
+
+# ------------------------------
+# A cut forward step must stop the checkpointed adjoint on every rank.
+
+msg = 'checkpointed adjoints require a fixed time step (no time step cuts)'
+rc = run('mpiexec -n 4 ../../mrhyde input_guard_cut.yaml > ckpt_guard_cut.log 2>&1', 300)
+found = expect_error('ckpt_guard_cut.log', msg)
+if rc in (0, RUN_TIMEOUT) or not found:
+  print('  Failure: input_guard_cut.yaml exited with %d, message %s.' % (rc, 'found' if found else 'missing'))
+  status += 1
 
 if status == 0:
   its.call('rm -rf *.dat ckpt*.log')

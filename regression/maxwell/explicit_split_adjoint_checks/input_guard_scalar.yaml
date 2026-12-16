@@ -1,0 +1,22 @@
+%YAML 1.1
+---
+# Guard deck: the source amplitude amp as an active scalar parameter, which the explicit adjoint
+# gives no gradient; the run must stop at setup.
+ANONYMOUS:
+  Mesh input file: input_fwe_pec.yaml
+  Physics input file: input_fwe_pec.yaml
+  Discretization input file: input_fwe_pec.yaml
+  Parameters input file: input_fwe_pec.yaml
+  Functions input file: input_fwe_pec.yaml
+  Solver input file: input_fwe_pec.yaml
+  Analysis input file: input_fwe_pec.yaml
+  Postprocess input file: input_fwe_pec.yaml
+  Parameters:
+    amp:
+      type: scalar
+      value: 1.0
+      usage: active
+  Functions:
+    eblock-0_0_4:
+      current x: 'amp*src_gate*(gt*exp(-2*timebub*(t<toff))*(z<zmax)*(z>zmin))'
+...

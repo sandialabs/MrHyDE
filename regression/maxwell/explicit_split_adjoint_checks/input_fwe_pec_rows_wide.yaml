@@ -1,0 +1,39 @@
+%YAML 1.1
+---
+# A regularizer Riesz map with the regularization also on eblock-0_0_4, where the control does not act.
+ANONYMOUS:
+  Mesh input file: input_fwe_pec.yaml
+  Physics input file: input_fwe_pec.yaml
+  Discretization input file: input_fwe_pec.yaml
+  Parameters input file: input_fwe_pec.yaml
+  Functions input file: input_fwe_pec.yaml
+  Solver input file: input_fwe_pec.yaml
+  Analysis input file: input_fwe_pec.yaml
+  Solver:
+    Parameter Riesz map:
+      type: regularizer
+  Postprocess:
+    compute objective: true
+    Objective functions:
+      EM Energy:
+        type: integrated control
+        function: '0.5*permittivity*(E[x]*E[x]+E[y]*E[y]+E[z]*E[z]) + 0.5/permeability*(B[x]*B[x]+B[y]*B[y]+B[z]*B[z])'
+        weight: 1.0e13
+        blocks: 'eblock-0_0_0 eblock-0_0_1 eblock-0_0_2 eblock-0_0_6 eblock-0_0_7 eblock-0_0_8'
+      RegObj:
+        type: integrated control
+        function: '0.0'
+        weight: 0.0
+        blocks: 'eblock-0_0_3 eblock-0_0_4 eblock-0_0_5'
+        Regularization functions:
+          l2reg:
+            type: integrated
+            location: volume
+            function: '0.5*(ctrl_current[x]*ctrl_current[x])+0.5*(ctrl_current[y]*ctrl_current[y])+0.5*(ctrl_current[z]*ctrl_current[z])'
+            weight: 7.5e7
+          curlreg:
+            type: integrated
+            location: volume
+            function: '0.5*(curl(ctrl_current)[x]*curl(ctrl_current)[x])+0.5*(curl(ctrl_current)[y]*curl(ctrl_current)[y])+0.5*(curl(ctrl_current)[z]*curl(ctrl_current)[z])'
+            weight: 1.4e-5
+...

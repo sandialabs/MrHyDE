@@ -1,0 +1,21 @@
+%YAML 1.1
+---
+# Both regularization weights 0, so the gradient check sees only the state's part.
+ANONYMOUS:
+  Mesh input file: input_fwe_pec.yaml
+  Physics input file: input_fwe_pec.yaml
+  Discretization input file: input_fwe_pec.yaml
+  Parameters input file: input_fwe_pec.yaml
+  Functions input file: input_fwe_pec.yaml
+  Solver input file: input_fwe_pec.yaml
+  Analysis input file: input_fwe_pec.yaml
+  Postprocess input file: input_fwe_pec.yaml
+  Postprocess:
+    Objective functions:
+      RegObj:
+        Regularization functions:
+          l2reg:
+            weight: 0.0
+          curlreg:
+            weight: 0.0
+...
