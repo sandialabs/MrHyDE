@@ -398,6 +398,20 @@ void ParameterManager<Node>::setupDiscretizedParameters(vector<vector<Teuchos::R
     param_exporter = Teuchos::rcp(new LA_Export(param_overlapped_map, param_owned_map));
     param_importer = Teuchos::rcp(new LA_Import(param_owned_map, param_overlapped_map));
     
+    // Computed here because a memory purge can drop the STK mesh before a binary parameter file is written or read.
+    const bool binary = settings->isSublist("Analysis")
+                        && (binaryParameterFiles(settings->sublist("Analysis"), "parameter storage format")
+                            || binaryParameterFiles(settings->sublist("Analysis"), "parameter recovery format"));
+    if (binary && !mesh->stk_mesh.is_null()) {
+      std::vector<stk::mesh::Entity> elements;
+      mesh->stk_mesh->getMyElements(elements);
+      std::vector<uint64_t> ids(elements.size());
+      for (size_t e=0; e<elements.size(); ++e) {
+        ids[e] = static_cast<uint64_t>(mesh->stk_mesh->elementGlobalId(elements[e]));
+      }
+      layout_check = hashSortedIds(ids);
+    }
+
     //vector< vector<int> > param_nodesOS(numParamUnknownsOS); // should be overlapped
     //vector< vector<int> > param_nodes(numParamUnknowns); // not overlapped -- for bounds
     vector< vector< vector<ScalarT> > > param_initial_vals; // custom initial guess set by assembler->groups
@@ -432,9 +446,7 @@ void ParameterManager<Node>::setupDiscretizedParameters(vector<vector<Teuchos::R
       if (!use_custom_initial_param_guess) {
         for (size_t i = 0; i < param_dofs_OS[n].size(); i++) {
           //if (have_dynamic_discretized) {
-            for (size_t j=0; j<discretized_params_over.size(); ++j) {
-              discretized_params_over[j]->replaceGlobalValue(param_dofs_OS[n][i],0,initialParamValues[n]);
-            }
+            param_slab_over->replaceGlobalValue(param_dofs_OS[n][i],0,initialParamValues[n]);
           //}
           //discretized_params_over->replaceGlobalValue(param_dofs_OS[n][i],0,initialParamValues[n]);
         }
@@ -444,9 +456,12 @@ void ParameterManager<Node>::setupDiscretizedParameters(vector<vector<Teuchos::R
     }
     //discretized_params->doExport(*discretized_params_over, *param_exporter, Tpetra::REPLACE);
     //if (have_dynamic_discretized) {
-      for (size_t i=0; i<discretized_params_over.size(); ++i) {
-        discretized_params[i]->doExport(*(discretized_params_over[i]), *param_exporter, Tpetra::REPLACE);
+      // Every slab starts from the same initial field.
+      param_slab->doExport(*param_slab_over, *param_exporter, Tpetra::REPLACE);
+      for (size_t i=0; i<control_params.size(); ++i) {
+        control_params[i]->assign(*param_slab);
       }
+      param_slab_index = -1;
     //}
   }
   else {

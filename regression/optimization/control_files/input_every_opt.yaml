@@ -1,0 +1,28 @@
+%YAML 1.1
+---
+ANONYMOUS:
+  Mesh input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Physics input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Discretization input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Parameters input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Functions input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Solver input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Analysis input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Postprocess input file: ../param_riesz_curlcurl/input_riesz.yaml
+  Mesh:
+    Xprocs: 2
+    Zprocs: 1
+  Analysis:
+    write parameters to file: true
+    parameter storage file: pevery
+    parameter storage format: binary
+    parameter write frequency: 2
+    ROL2:
+      General:
+        Output Level: 1
+        Do grad+hessvec check: false
+      Status Test:
+        Iteration Limit: 3
+        Gradient Tolerance: 1.0e-14
+        Step Tolerance: 1.0e-14
+...

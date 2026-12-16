@@ -94,8 +94,20 @@ checks = [
 
 status += check_predicates('mrhyde.log', checks, verbose=True)
 
+# Same deck with the source not wrapped in src_gate: the exact path must stop.
+status += its.call('mpiexec -n 3 ../../mrhyde input_nogate.yaml >& mrhyde_nogate.log', ignore_status=True)
+nogate_checks = [
+  ('[HESSIAN] reports the exact path',
+   pred_contains('[HESSIAN] exact: tangent sweeps with src_gate = 0')),
+  ('ungated source stops the run',
+   pred_contains('but no expression in the input uses it')),
+  ('no ROL iterations after the stop',
+   lambda text: ('Iteration Limit Exceeded' not in text, 'stopped before ROL iterated')),
+]
+status += check_predicates('mrhyde_nogate.log', nogate_checks, verbose=True)
+
 if its.opts.clean and not status:
-  status += its.call('rm -f mrhyde.log')
+  status += its.call('rm -f mrhyde.log mrhyde_nogate.log')
 
 # ==============================================================================
 if status == 0: print('Success.')

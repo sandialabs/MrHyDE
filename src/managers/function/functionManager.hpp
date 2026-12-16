@@ -166,6 +166,9 @@ public:
    */
   bool hasFunction(const std::string & fname, const std::string & location = "side ip");
 
+  // True if fname reads a field whose name contains one of names, directly or through the functions it calls.
+  bool readsAny(const std::string & fname, const std::string & location, const std::vector<std::string> & names);
+
   // ========================================================================================
   // Public data members
   // ========================================================================================
@@ -187,6 +190,8 @@ private:
   std::vector<std::string> known_ops_;    ///< Operators recognized by the interpreter.
 
   Teuchos::RCP<Interpreter<EvalT> > interpreter_; ///< Interpreter for expression parsing and evaluation.
+
+  bool readsAny(const size_t & findex, const size_t & tindex, const std::vector<std::string> & names);
 };
 
 } // namespace MrHyDE

@@ -12,6 +12,7 @@ cmake \
 -D Trilinos_ENABLE_EXPLICIT_INSTANTIATION:BOOL=ON \
 -D TPL_ENABLE_Boost=ON \
 -D Trilinos_ENABLE_MueLu:BOOL=ON \
+-D Trilinos_ENABLE_Zoltan2:BOOL=ON \
 -D Trilinos_ENABLE_Panzer:BOOL=ON \
 -D Trilinos_ENABLE_Compadre:BOOL=ON \
 -D Trilinos_ENABLE_ROL:BOOL=ON \
