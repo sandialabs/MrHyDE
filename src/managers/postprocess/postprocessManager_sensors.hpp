@@ -297,15 +297,17 @@ void PostprocessManager<Node>::importSensorsFromFiles(const int &objID)
 
   bool addproc = settings->sublist("Postprocess").get<bool>("add processor rank to sensor files",false);
   if (addproc) {
-    if (objectives[objID].sensor_points_file.ends_with(".dat")) {
+    if (objectives[objID].sensor_points_file.size() >= 4 &&
+        objectives[objID].sensor_points_file.compare(objectives[objID].sensor_points_file.size() - 4, 4, ".dat") == 0) {
       objectives[objID].sensor_points_file.resize(objectives[objID].sensor_points_file.size() - 4);
     }
     std::stringstream sfile;
     sfile << objectives[objID].sensor_points_file << "." << Comm->getRank() << ".dat";
     objectives[objID].sensor_points_file = sfile.str();
-  
+
     if (objectives[objID].sensor_data_file != "") {
-      if (objectives[objID].sensor_data_file.ends_with(".dat")) {
+      if (objectives[objID].sensor_data_file.size() >= 4 &&
+          objectives[objID].sensor_data_file.compare(objectives[objID].sensor_data_file.size() - 4, 4, ".dat") == 0) {
         objectives[objID].sensor_data_file.resize(objectives[objID].sensor_points_file.size() - 4);
       }
       
@@ -696,8 +698,29 @@ void PostprocessManager<Node>::importSensorsOnQuadrature(const int &objID)
   if (numFound != qdata.extent(0)) {
     // throw an error
   }
+    
+    // sensor_found needs to be an array that knows about the global number of sensors on all procs
+    Teuchos::Array<int> ldata(Comm->getSize(), 0);
+    Teuchos::Array<int> gdata(Comm->getSize(), 0);
+    ldata[Comm->getRank()] = numFound;
+    Teuchos::reduceAll(*Comm, Teuchos::REDUCE_SUM, Comm->getSize(), &ldata[0], &gdata[0]);
+    
+    int totalsens = 0;
+    for (size_t i=0; i<gdata.size(); ++i) {
+        totalsens += gdata[i];
+    }
+    int start = 0;
+    for (size_t i=0; i<Comm->getRank(); ++i) {
+        start += gdata[i];
+    }
+    
+    Kokkos::View<bool *, HostDevice> gspts_found("sensors found", totalsens);
+    for (size_t i=0; i<numFound; ++i) {
+        gspts_found(start+i) = true;
+    }
+    
   objectives[objID].numSensors = numFound;
-  objectives[objID].sensor_found = spts_found;
+  objectives[objID].sensor_found = gspts_found;
   
   if (numFound > 0) {
 
@@ -796,8 +819,28 @@ void PostprocessManager<Node>::importSensorsOnBndryQuadrature(const int &objID)
   if (numFound != qdata.extent(0)) {
     // throw an error
   }
+    
+    // sensor_found needs to be an array that knows about the global number of sensors on all procs
+    Teuchos::Array<int> ldata(Comm->getSize(), 0);
+    Teuchos::Array<int> gdata(Comm->getSize(), 0);
+    ldata[Comm->getRank()] = numFound;
+    Teuchos::reduceAll(*Comm, Teuchos::REDUCE_SUM, Comm->getSize(), &ldata[0], &gdata[0]);
+    
+    int totalsens = 0;
+    for (size_t i=0; i<gdata.size(); ++i) {
+        totalsens += gdata[i];
+    }
+    int start = 0;
+    for (size_t i=0; i<Comm->getRank(); ++i) {
+        start += gdata[i];
+    }
+    Kokkos::View<bool *, HostDevice> gspts_found("sensors found", totalsens);
+    for (size_t i=0; i<numFound; ++i) {
+        gspts_found(start+i) = true;
+    }
+    
   objectives[objID].numSensors = numFound;
-  objectives[objID].sensor_found = spts_found;
+  objectives[objID].sensor_found = gspts_found;
 
   if (numFound > 0) {
 
@@ -1056,7 +1099,7 @@ void PostprocessManager<Node>::locateSensorPoints(const int & block,
 
             auto inRefgrp = assembler->disc->checkInclusionPhysicalData(phys_pt, cids,
                                                                         assembler->groupData[block]->cell_topo,
-                                                                        block, 1.0e-14);
+                                                                        block, 1.0e-12);
             auto inRef_host = create_mirror_view(inRefgrp);
             deep_copy(inRef_host, inRefgrp);
             if (inRef_host(0, 0))
@@ -1121,7 +1164,7 @@ void PostprocessManager<Node>::locateSensorPoints(const int & block,
 
 template <class Node>
 void PostprocessManager<Node>::computeSensorSolution(vector<vector_RCP> &current_soln,
-                                                     const ScalarT &current_time)
+                                                     const ScalarT &current_time, const ScalarT &deltat)
 {
 
   Teuchos::TimeMonitor localtimer(*sensorSolutionTimer);
@@ -1211,6 +1254,7 @@ void PostprocessManager<Node>::computeSensorSolution(vector<vector_RCP> &current
         } // sensor points
         // KokkosTools::print(sensordat);
 
+
         if (objectives[r].output_type == "dft" || objectives[r].output_type == "integrated dft") {
           std::complex<double> imagi(0.0, 1.0);
           int N = objectives[r].dft_num_freqs;
@@ -1223,19 +1267,21 @@ void PostprocessManager<Node>::computeSensorSolution(vector<vector_RCP> &current
           else {
             newdft = objectives[r].sensor_solution_dft;
           }
-          for (int j = 0; j < N; ++j) {
-            for (int k = 0; k < N; ++k) {
-              double freq = static_cast<double>(k * j / N);
-              freq *= -2.0 * PI;
-              for (size_type n = 0; n < newdft.extent(0); ++n) {
-                for (size_type m = 0; m < newdft.extent(1); ++m) {
-                  for (size_type p = 0; p < newdft.extent(2); ++p) {
-                    newdft(n, m, p, k) += sensordat(n, m, p) * std::exp(imagi * freq);
-                  }
+		  
+          for (int k = 0; k < N; ++k) {
+            double freq = objectives[r].dft_frequencies[k];
+            double phase = -2.0 * PI * freq * current_time;
+            std::complex<double> kernel = std::exp(imagi * phase);
+            
+            for (size_type n = 0; n < newdft.extent(0); ++n) {
+              for (size_type m = 0; m < newdft.extent(1); ++m) {
+                for (size_type p = 0; p < newdft.extent(2); ++p) {
+                  newdft(n, m, p, k) += sensordat(n, m, p) * kernel; // * deltat
                 }
               }
             }
           }
+          
         }
         else {
           objectives[r].sensor_solution_data.push_back(sensordat);
@@ -1244,7 +1290,8 @@ void PostprocessManager<Node>::computeSensorSolution(vector<vector_RCP> &current
       } // objectives
     }
   }
-
+  
   debugger->print(1, "******** Finished PostprocessManager::computeSensorSolution ...");
 }
+
 

@@ -22,6 +22,15 @@
 #include "postprocessTools.hpp"
 #include "MrHyDE_Debugger.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <complex>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <stdexcept>
+
 #if defined(MrHyDE_ENABLE_FFTW)
 #include "fftInterface.hpp"
 #endif
@@ -92,28 +101,30 @@ public:
    * @param current_soln Current solution vectors
    * @param current_time Current time value
    * @param stepnum      Time step number
+   * @param deltat       Time step size, used by the DFT accumulators and the sensors
    */
   void record(vector<vector_RCP> & current_soln, const ScalarT & current_time,
-              const int & stepnum);
-  
+              const int & stepnum, const ScalarT & deltat);
+
   /**
    * @brief Records solution fields, with separate states for storage and for output
    * @param current_soln States stored for the adjoint, written by writeStateToFile and used for the
    *                     objectives and responses
    * @param current_time Current time value
    * @param stepnum      Time step number
-   * @param output_soln  States used for the exodus output, errors, flux responses, integrated
-   *                     quantities, weighted norm and sensors
+   * @param deltat       Time step size, used by the DFT accumulators and the sensors
+   * @param output_soln  States used for the exodus output, the DFT accumulators (NF2FF, lumped
+   *                     ports), errors, flux responses, integrated quantities, weighted norm and sensors
    */
   void record(vector<vector_RCP> & current_soln, const ScalarT & current_time,
-              const int & stepnum, vector<vector_RCP> & output_soln);
-  
+              const int & stepnum, const ScalarT & deltat, vector<vector_RCP> & output_soln);
+
   /**
    * @brief As above, with a third list of states for the objectives and responses
    * @param objective_soln States used for the objectives and responses
    */
   void record(vector<vector_RCP> & current_soln, const ScalarT & current_time,
-              const int & stepnum, vector<vector_RCP> & output_soln,
+              const int & stepnum, const ScalarT & deltat, vector<vector_RCP> & output_soln,
               vector<vector_RCP> & objective_soln);
   
   /**
@@ -279,7 +290,30 @@ public:
    * @param[in] current_time  Current time.
    */
   void computeSensorSolution(vector<vector_RCP> & current_soln,
-                             const ScalarT & current_time);
+                             const ScalarT & current_time, const ScalarT & deltat);
+
+  /**
+   * @brief Accumulates electric-field DFT data used by the NF2FF output.
+   */
+  void accumulateNF2FF(vector<vector_RCP> & current_soln,
+                       const ScalarT & current_time, const ScalarT & deltat);
+
+  /**
+   * @brief Writes NF2FF data to the configured CSV file.
+   */
+  void writeNF2FF();
+
+  /**
+   * @brief Accumulates frequency-domain field data used by lumped-port parameters.
+   */
+  void accumulateLumpedPortParameters(vector<vector_RCP> & current_soln,
+                                      const ScalarT & current_time,
+                                      const ScalarT & deltat);
+
+  /**
+   * @brief Writes lumped-port parameters to the configured CSV file.
+   */
+  void writeLumpedPortParameters();
   
   // ========================================================================================
   // ========================================================================================
@@ -810,7 +844,127 @@ public:
   
   bool is_hdsa_analysis; ///< Whether HDSA analysis is performed.
   
+  struct NF2FFSurfaceGroup {
+    size_t block = 0;
+    size_t group = 0;
+    Kokkos::View<ScalarT *****, AssemblyDevice> electric_E_dft;
+  };
+
+  struct NF2FFPort {
+    string name;
+    string block_name;
+    size_t block = 0;
+    ScalarT polarization_x = 0.0;
+    ScalarT polarization_y = 0.0;
+    ScalarT polarization_z = 1.0;
+    ScalarT impedance = 50.0;
+    ScalarT amplitude = 1.0;
+    ScalarT volume = 0.0;
+    ScalarT height = 0.0;
+    ScalarT area = 0.0;
+    ScalarT conductivity = 0.0;
+    ScalarT tau = 0.0;
+    ScalarT offset = 0.0;
+    ScalarT carrier_frequency = 0.0;
+    string source_type = "gaussian derivative";
+    vector<std::complex<ScalarT> > source_dft;
+  };
+
+  struct NF2FFPortGroup {
+    size_t port = 0;
+    size_t block = 0;
+    size_t group = 0;
+    Kokkos::View<ScalarT *****, AssemblyDevice> electric_E_dft;
+  };
+
+  struct LumpedPortParameterSurfaceGroup {
+    size_t block = 0;
+    size_t group = 0;
+    Kokkos::View<ScalarT *****, AssemblyDevice> electric_E_dft;
+  };
+
+  struct LumpedPortParameterPortGroup {
+    size_t port = 0;
+    size_t block = 0;
+    size_t group = 0;
+    Kokkos::View<ScalarT *****, AssemblyDevice> electric_E_dft;
+  };
+
+  struct LumpedPortParameterVolumeGroup {
+    size_t block = 0;
+    size_t group = 0;
+    Kokkos::View<ScalarT *****, AssemblyDevice> field_dft;
+    Kokkos::View<ScalarT ***, AssemblyDevice> storage_coefficients;
+    Kokkos::View<ScalarT ***, AssemblyDevice> loss_coefficients;
+    Kokkos::View<ScalarT **, AssemblyDevice> radiation_coefficients;
+    bool material_coefficients_initialized = false;
+  };
+
+  struct LumpedPortParameterSettings {
+    bool save = false;
+    bool save_stored_energy_q = false;
+    string output_file = "Results/LumpedPort";
+    int nfrequency = 1;
+    ScalarT min_frequency = 0.0;
+    ScalarT max_frequency = 0.0;
+    vector<ScalarT> frequencies;
+    Kokkos::View<ScalarT *, AssemblyDevice> frequency_device;
+    string radiation_sideset;
+    bool has_radiation_surface = false;
+    ScalarT radiation_c0 = 0.0;
+    ScalarT radiation_eta0 = 0.0;
+    bool radiation_constants_initialized = false;
+    bool radiation_materials_initialized = false;
+  };
+
+  struct NF2FFSettings {
+    bool save = false;
+    string mode = "scattering";
+    string sideset = "abc";
+    string output_file = "Results/nf2ff";
+    int nfrequency = 1;
+    int ntheta = 1;
+    int nphi = 1;
+    ScalarT min_frequency = 0.0;
+    ScalarT max_frequency = 0.0;
+    ScalarT min_theta = 0.0;
+    ScalarT max_theta = 0.0;
+    ScalarT min_phi = 0.0;
+    ScalarT max_phi = 0.0;
+    vector<ScalarT> frequencies;
+    Kokkos::View<ScalarT *, AssemblyDevice> frequency_device;
+    vector<std::complex<ScalarT> > source_te_dft;
+    vector<std::complex<ScalarT> > source_tm_dft;
+    ScalarT source_amplitude = 0.0;
+    ScalarT source_te = 0.0;
+    ScalarT source_tm = 0.0;
+    ScalarT c0 = 0.0;
+    ScalarT eta0 = 0.0;
+    string manual_incident_sideset;
+    int automatic_planewave_index = -1;
+    int automatic_planewave_count = 0;
+    bool constants_initialized = false;
+    bool scattering_source_initialized = false;
+  };
+
+  NF2FFSettings nf2ff;
+  vector<NF2FFSurfaceGroup> nf2ff_surface_groups;
+  vector<NF2FFPort> nf2ff_ports;
+  vector<NF2FFPortGroup> nf2ff_port_groups;
+
+  LumpedPortParameterSettings lumped_port_parameters;
+  vector<NF2FFPort> lumped_port_parameter_ports;
+  vector<LumpedPortParameterSurfaceGroup> lumped_port_parameter_surface_groups;
+  vector<LumpedPortParameterPortGroup> lumped_port_parameter_port_groups;
+  vector<LumpedPortParameterVolumeGroup> lumped_port_parameter_volume_groups;
+
 private:
+
+  /**
+   * @brief Returns true when the current sample belongs in the active DFT window.
+   */
+  bool useCurrentTimeForDFT(const vector<NF2FFPort> & ports,
+                            const ScalarT & current_time) const;
   
   Teuchos::RCP<Teuchos::Time> computeErrorTimer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::Postprocess::computeError"); ///< Timer for error computation.
   Teuchos::RCP<Teuchos::Time> writeSolutionTimer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::Postprocess::writeSolution"); ///< Timer for solution writing.

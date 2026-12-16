@@ -366,7 +366,7 @@ void maxwell<EvalT>::boundaryResidual() {
       parallel_for("maxwell bndry resid ABC",
                    RangePolicy<AssemblyExec>(0,wkset->numElem),
                    MRHYDE_LAMBDA (const int elem ) {
-    
+    	
         for (size_type pt=0; pt<basis.extent(2); pt++ ) {
           EvalT kappa = rindex(elem,pt)/std::sqrt(epsilon(elem,pt)*mu(elem,pt));
           EvalT nce_x = ny(elem,pt)*Ez(elem,pt) - nz(elem,pt)*Ey(elem,pt);

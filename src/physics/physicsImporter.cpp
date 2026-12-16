@@ -46,6 +46,7 @@
 #include "phase_elliptic.hpp"
 #include "levelSet.hpp"
 #include "maxwell_bianisotropic.hpp"
+#include "maxwell_general.hpp"
 #include "mhd.hpp"
 #include "induction.hpp"
 
@@ -149,6 +150,11 @@ vector<Teuchos::RCP<PhysicsBase<EvalT> > > PhysicsImporter<EvalT>::import(vector
     // Maxwell with bianisotropic materials
     if (modname == "maxwell bianisotropic") {
       modules.push_back(Teuchos::rcp(new maxwell_bianisotropic<EvalT>(settings, dimension) ) );
+    }
+	
+    // Maxwell with general anisotropic/bianisotropic lossy materials
+    if (modname == "maxwell general") {
+      modules.push_back(Teuchos::rcp(new maxwell_general<EvalT>(settings, dimension) ) );
     }
     
     // Multiple Species PhaseField

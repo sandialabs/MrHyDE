@@ -372,6 +372,12 @@ void Workset<EvalT>::addSolutionField(string & var, size_t & set_index,
     soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")[v]", set_index, soltype, var_index));
     soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")[w]", set_index, soltype, var_index));
     soln_fields.push_back(SolutionField<EvalT>(var+"_t", set_index, soltype, var_index));
+    soln_fields.push_back(SolutionField<EvalT>("grad("+var+")_t[x]", set_index, soltype, var_index));
+    soln_fields.push_back(SolutionField<EvalT>("grad("+var+")_t[y]", set_index, soltype, var_index));
+    soln_fields.push_back(SolutionField<EvalT>("grad("+var+")_t[z]", set_index, soltype, var_index));
+    soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")_t[u]", set_index, soltype, var_index));
+    soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")_t[v]", set_index, soltype, var_index));
+    soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")_t[w]", set_index, soltype, var_index));
     side_soln_fields.push_back(SolutionField<EvalT>(var, set_index, soltype, var_index));
     side_soln_fields.push_back(SolutionField<EvalT>("grad("+var+")[x]", set_index, soltype, var_index));
     side_soln_fields.push_back(SolutionField<EvalT>("grad("+var+")[y]", set_index, soltype, var_index));
@@ -379,6 +385,12 @@ void Workset<EvalT>::addSolutionField(string & var, size_t & set_index,
     side_soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")[u]", set_index, soltype, var_index));
     side_soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")[v]", set_index, soltype, var_index));
     side_soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")[w]", set_index, soltype, var_index));
+    side_soln_fields.push_back(SolutionField<EvalT>("grad("+var+")_t[x]", set_index, soltype, var_index));
+    side_soln_fields.push_back(SolutionField<EvalT>("grad("+var+")_t[y]", set_index, soltype, var_index));
+    side_soln_fields.push_back(SolutionField<EvalT>("grad("+var+")_t[z]", set_index, soltype, var_index));
+    side_soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")_t[u]", set_index, soltype, var_index));
+    side_soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")_t[v]", set_index, soltype, var_index));
+    side_soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")_t[w]", set_index, soltype, var_index));
     point_soln_fields.push_back(SolutionField<EvalT>(var, set_index, soltype, var_index));
     point_soln_fields.push_back(SolutionField<EvalT>("grad("+var+")[x]", set_index, soltype, var_index));
     point_soln_fields.push_back(SolutionField<EvalT>("grad("+var+")[y]", set_index, soltype, var_index));
@@ -386,6 +398,12 @@ void Workset<EvalT>::addSolutionField(string & var, size_t & set_index,
     point_soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")[u]", set_index, soltype, var_index));
     point_soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")[v]", set_index, soltype, var_index));
     point_soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")[w]", set_index, soltype, var_index));
+    point_soln_fields.push_back(SolutionField<EvalT>("grad("+var+")_t[x]", set_index, soltype, var_index));
+    point_soln_fields.push_back(SolutionField<EvalT>("grad("+var+")_t[y]", set_index, soltype, var_index));
+    point_soln_fields.push_back(SolutionField<EvalT>("grad("+var+")_t[z]", set_index, soltype, var_index));
+    point_soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")_t[u]", set_index, soltype, var_index));
+    point_soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")_t[v]", set_index, soltype, var_index));
+    point_soln_fields.push_back(SolutionField<EvalT>("phasegrad("+var+")_t[w]", set_index, soltype, var_index));
     
   }
   else if (basistype.substr(0,4) == "HDIV" ) {
@@ -397,14 +415,17 @@ void Workset<EvalT>::addSolutionField(string & var, size_t & set_index,
     soln_fields.push_back(SolutionField<EvalT>(var+"_t[x]", set_index, soltype, var_index));
     soln_fields.push_back(SolutionField<EvalT>(var+"_t[y]", set_index, soltype, var_index));
     soln_fields.push_back(SolutionField<EvalT>(var+"_t[z]", set_index, soltype, var_index));
+    soln_fields.push_back(SolutionField<EvalT>("div("+var+")_t", set_index, soltype, var_index));
     side_soln_fields.push_back(SolutionField<EvalT>(var+"[x]", set_index, soltype, var_index));
     side_soln_fields.push_back(SolutionField<EvalT>(var+"[y]", set_index, soltype, var_index));
     side_soln_fields.push_back(SolutionField<EvalT>(var+"[z]", set_index, soltype, var_index));
     side_soln_fields.push_back(SolutionField<EvalT>("div("+var+")", set_index, soltype, var_index));
+    side_soln_fields.push_back(SolutionField<EvalT>("div("+var+")_t", set_index, soltype, var_index));
     point_soln_fields.push_back(SolutionField<EvalT>(var+"[x]", set_index, soltype, var_index));
     point_soln_fields.push_back(SolutionField<EvalT>(var+"[y]", set_index, soltype, var_index));
     point_soln_fields.push_back(SolutionField<EvalT>(var+"[z]", set_index, soltype, var_index));
     point_soln_fields.push_back(SolutionField<EvalT>("div("+var+")", set_index, soltype, var_index));
+    point_soln_fields.push_back(SolutionField<EvalT>("div("+var+")_t", set_index, soltype, var_index));
     
   }
   else if (basistype.substr(0,4) == "HVOL") {
@@ -422,11 +443,15 @@ void Workset<EvalT>::addSolutionField(string & var, size_t & set_index,
     soln_fields.push_back(SolutionField<EvalT>(var+"[z]", set_index, soltype, var_index));
     if (dimension == 2) {
       soln_fields.push_back(SolutionField<EvalT>("curl("+var+")", set_index, soltype, var_index));
+      soln_fields.push_back(SolutionField<EvalT>("curl("+var+")_t", set_index, soltype, var_index));
     }
     else {
       soln_fields.push_back(SolutionField<EvalT>("curl("+var+")[x]", set_index, soltype, var_index));
       soln_fields.push_back(SolutionField<EvalT>("curl("+var+")[y]", set_index, soltype, var_index));
       soln_fields.push_back(SolutionField<EvalT>("curl("+var+")[z]", set_index, soltype, var_index));
+      soln_fields.push_back(SolutionField<EvalT>("curl("+var+")_t[x]", set_index, soltype, var_index));
+      soln_fields.push_back(SolutionField<EvalT>("curl("+var+")_t[y]", set_index, soltype, var_index));
+      soln_fields.push_back(SolutionField<EvalT>("curl("+var+")_t[z]", set_index, soltype, var_index));
     }
     soln_fields.push_back(SolutionField<EvalT>(var+"_t[x]", set_index, soltype, var_index));
     soln_fields.push_back(SolutionField<EvalT>(var+"_t[y]", set_index, soltype, var_index));
@@ -436,22 +461,30 @@ void Workset<EvalT>::addSolutionField(string & var, size_t & set_index,
     side_soln_fields.push_back(SolutionField<EvalT>(var+"[z]", set_index, soltype, var_index));
     if (dimension == 2) {
       side_soln_fields.push_back(SolutionField<EvalT>("curl("+var+")", set_index, soltype, var_index));
+      side_soln_fields.push_back(SolutionField<EvalT>("curl("+var+")_t", set_index, soltype, var_index));
     }
     else {
       side_soln_fields.push_back(SolutionField<EvalT>("curl("+var+")[x]", set_index, soltype, var_index));
       side_soln_fields.push_back(SolutionField<EvalT>("curl("+var+")[y]", set_index, soltype, var_index));
       side_soln_fields.push_back(SolutionField<EvalT>("curl("+var+")[z]", set_index, soltype, var_index));
+      side_soln_fields.push_back(SolutionField<EvalT>("curl("+var+")_t[x]", set_index, soltype, var_index));
+      side_soln_fields.push_back(SolutionField<EvalT>("curl("+var+")_t[y]", set_index, soltype, var_index));
+      side_soln_fields.push_back(SolutionField<EvalT>("curl("+var+")_t[z]", set_index, soltype, var_index));
     }
     point_soln_fields.push_back(SolutionField<EvalT>(var+"[x]", set_index, soltype, var_index));
     point_soln_fields.push_back(SolutionField<EvalT>(var+"[y]", set_index, soltype, var_index));
     point_soln_fields.push_back(SolutionField<EvalT>(var+"[z]", set_index, soltype, var_index));
     if (dimension == 2) {
       point_soln_fields.push_back(SolutionField<EvalT>("curl("+var+")", set_index, soltype, var_index));
+      point_soln_fields.push_back(SolutionField<EvalT>("curl("+var+")_t", set_index, soltype, var_index));
     }
     else {
       point_soln_fields.push_back(SolutionField<EvalT>("curl("+var+")[x]", set_index, soltype, var_index));
       point_soln_fields.push_back(SolutionField<EvalT>("curl("+var+")[y]", set_index, soltype, var_index));
       point_soln_fields.push_back(SolutionField<EvalT>("curl("+var+")[z]", set_index, soltype, var_index));
+      point_soln_fields.push_back(SolutionField<EvalT>("curl("+var+")_t[x]", set_index, soltype, var_index));
+      point_soln_fields.push_back(SolutionField<EvalT>("curl("+var+")_t[y]", set_index, soltype, var_index));
+      point_soln_fields.push_back(SolutionField<EvalT>("curl("+var+")_t[z]", set_index, soltype, var_index));
     }
     soln_fields.push_back(SolutionField<EvalT>("div("+var+")", set_index, soltype, var_index));
   }
@@ -1488,7 +1521,7 @@ void Workset<EvalT>::evaluateSolutionField(const int & fieldnum) {
     View_EvalT2 solvals;
     size_t solindex = sol_vals_index[soln_fields[fieldnum].set_index_][soln_fields[fieldnum].variable_index_];
     if (soln_fields[fieldnum].variable_type_ == "solution") { // solution
-      if (soln_fields[fieldnum].derivative_type_ == "time" ) {
+      if (soln_fields[fieldnum].derivative_type_.find("time") != std::string::npos ) {
         solvals = sol_dot_vals[solindex];
       }
       else {
@@ -1512,7 +1545,7 @@ void Workset<EvalT>::evaluateSolutionField(const int & fieldnum) {
     
     int component = soln_fields[fieldnum].component_;
     
-    if (soln_fields[fieldnum].derivative_type_ == "div" || (soln_fields[fieldnum].derivative_type_ == "div" && dimension == 2)) {
+    if (soln_fields[fieldnum].derivative_type_.find("div") !=std::string::npos || (soln_fields[fieldnum].derivative_type_.find("div") !=std::string::npos && dimension == 2)) {
       if (phase_dimension > 0) {
         auto sbasis = basis_div[basis_id];
         int pbasis_id = phase_set_usebasis[sindex][vindex];
@@ -1562,7 +1595,7 @@ void Workset<EvalT>::evaluateSolutionField(const int & fieldnum) {
     }
     else {
       CompressedView<View_Sc4> sbasis;
-      if (soln_fields[fieldnum].derivative_type_ == "grad") {
+      if (soln_fields[fieldnum].derivative_type_.find("grad") !=std::string::npos) {
         if (isOnSide) {
           sbasis = basis_grad_side[basis_id];
         }
@@ -1570,7 +1603,7 @@ void Workset<EvalT>::evaluateSolutionField(const int & fieldnum) {
           sbasis = basis_grad[basis_id];
         }
       }
-      else if (soln_fields[fieldnum].derivative_type_ == "curl") {
+      else if (soln_fields[fieldnum].derivative_type_.find("curl") !=std::string::npos) {
         if (isOnSide) {
           // not implemented
         }
@@ -1599,7 +1632,7 @@ void Workset<EvalT>::evaluateSolutionField(const int & fieldnum) {
       if (phase_dimension > 0) {
         CompressedView<View_Sc4> pbasis;
         int pbasis_id = phase_set_usebasis[sindex][vindex];
-        if (soln_fields[fieldnum].derivative_type_ == "phasegrad") {
+        if (soln_fields[fieldnum].derivative_type_.find("phasegrad") !=std::string::npos) {
           if (isOnSide) {
             pbasis = phase_basis_grad_side[pbasis_id];
           }
@@ -1607,7 +1640,7 @@ void Workset<EvalT>::evaluateSolutionField(const int & fieldnum) {
             pbasis = phase_basis_grad[pbasis_id];
           }
         }
-        else if (soln_fields[fieldnum].derivative_type_ == "phasecurl") {
+        else if (soln_fields[fieldnum].derivative_type_.find("phasecurl") !=std::string::npos) {
           if (isOnSide) {
             // not implemented
           }
@@ -1686,7 +1719,7 @@ void Workset<EvalT>::evaluateSideSolutionField(const int & fieldnum) {
   auto fielddata = side_soln_fields[fieldnum].data_;
   
   bool proceed = true;
-  if (side_soln_fields[fieldnum].derivative_type_ == "time" ) {
+  if (side_soln_fields[fieldnum].derivative_type_.find("time") !=std::string::npos ) {
     if (!isTransient) {
       proceed = false;
     }
@@ -1716,7 +1749,7 @@ void Workset<EvalT>::evaluateSideSolutionField(const int & fieldnum) {
     View_EvalT2 solvals;
     if (side_soln_fields[fieldnum].variable_type_ == "solution") { // solution
       size_t uindex = sol_vals_index[side_soln_fields[fieldnum].set_index_][side_soln_fields[fieldnum].variable_index_];
-      if (side_soln_fields[fieldnum].derivative_type_ == "time" ) {
+      if (side_soln_fields[fieldnum].derivative_type_.find("time") !=std::string::npos ) {
         solvals = sol_dot_vals[uindex];
       }
       else {
@@ -1740,7 +1773,7 @@ void Workset<EvalT>::evaluateSideSolutionField(const int & fieldnum) {
     
     int component = side_soln_fields[fieldnum].component_;
     
-    if (side_soln_fields[fieldnum].derivative_type_ == "div") {
+    if (side_soln_fields[fieldnum].derivative_type_.find("div") !=std::string::npos) {
       auto sbasis = basis_div[basis_id];
       size_t teamSize = std::min(maxTeamSize,sbasis.extent(2));
       
@@ -1761,7 +1794,7 @@ void Workset<EvalT>::evaluateSideSolutionField(const int & fieldnum) {
     }
     else {
       CompressedView<View_Sc4> cbasis;
-      if (side_soln_fields[fieldnum].derivative_type_ == "grad") {
+      if (side_soln_fields[fieldnum].derivative_type_.find("grad") !=std::string::npos) {
         cbasis = basis_grad_side[basis_id];
       }
       else {

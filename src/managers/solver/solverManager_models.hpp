@@ -127,6 +127,8 @@ void SolverManager<Node>::adjointModel(MrHyDE_OptVector & gradient) {
     is_adjoint = true;
 
     params->sacadoizeParams(false);
+    linalg->resetAllJacobian();
+
     linalg->startSweep(is_adjoint);
 
     vector<vector_RCP> phi = setInitial();

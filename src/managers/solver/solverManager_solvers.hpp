@@ -29,7 +29,7 @@ void SolverManager<Node>::steadySolver(vector<vector_RCP> & sol) {
                             zero_soln, zero_soln, zero_soln);
     }
   }
-  postproc->record(sol, current_time, 0);
+  postproc->record(sol, current_time, 0, deltat);
   
   debugger->print("**** Finished SolverManager::steadySolver");
 
@@ -156,8 +156,8 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
       }
     }
     
-    postproc->record(sol,current_time,0,sol_out);
-    
+    postproc->record(sol,current_time,0,deltat,sol_out);
+
     // E-only end terms of the objective: S_E = 0.5 eps int_obs |E|^2 (the EM-energy objective)
     bool end_terms = align_B && postproc->compute_objective && !postproc->is_incremental;
     ScalarT eps_end = end_terms ? this->explicitSplitConstant("permittivity") : 1.0;
@@ -203,10 +203,10 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
         if (align_B) { // sol_prev[1][0] holds B^{n-1}
           sol_out[1]->update(0.5, *(sol_prev[1][0]), 0.5, *(sol[1]), 0.0);
           vector<vector_RCP> sol_obj = {sol[0], sol_prev[1][0]};
-          postproc->record(sol,current_time,stepProg,sol_out,sol_obj);
+          postproc->record(sol,current_time,stepProg,deltat,sol_out,sol_obj);
         }
         else {
-          postproc->record(sol,current_time,stepProg,sol_out);
+          postproc->record(sol,current_time,stepProg,deltat,sol_out);
         }
         
       }
