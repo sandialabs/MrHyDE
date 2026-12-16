@@ -6,67 +6,6 @@
  Questions? Contact Tim Wildey (tmwilde@sandia.gov) 
 ************************************************************************/
 
-namespace {
-  // Restores the flag when leaving scope (including if the solve throws), so the
-  // next forward/adjoint is not left stuck in incremental mode.
-  struct BoolFlagGuard {
-    bool & flag_;
-    BoolFlagGuard(bool & f) : flag_(f) { flag_ = true; }
-    ~BoolFlagGuard() { flag_ = false; }
-    BoolFlagGuard(const BoolFlagGuard &) = delete;
-    BoolFlagGuard & operator=(const BoolFlagGuard &) = delete;
-  };
-
-  // RAII: set a scalar param to 0 on entry and restore the value it had on exit (including throw),
-  // so a guard opened while the param is already 0 leaves it at 0. quiet: no "Updated Params" lines.
-  // With dynamic scalar params, getParam and setParam act on the slice of the current time index
-  // only; a guard held while the time index moves restores its saved value into the later slice.
-  // setParam changes paramvals only. sacadoizeParams copies them into the device views of every time
-  // slice, and updateDynamicParams copies the current slice into the view the assembly reads, so the
-  // new value takes effect at once, not only after the next time step selects its slice.
-  template<class ParamsPtr>
-  struct ScalarParamGuard {
-    ParamsPtr & params_;
-    string name_;
-    bool print_;
-    vector<ScalarT> saved_;
-    ScalarParamGuard(ParamsPtr & p, const string & name, const bool & quiet = false)
-      : params_(p), name_(name), print_(!quiet), saved_(p->getParam(name)) {
-      vector<ScalarT> off(saved_.size(), 0.0);
-      params_->setParam(off, name_, print_);
-      params_->sacadoizeParams(false);
-      params_->updateDynamicParams(params_->dynamic_timeindex);
-    }
-    ~ScalarParamGuard() {
-      params_->setParam(saved_, name_, print_);
-      params_->sacadoizeParams(false);
-      params_->updateDynamicParams(params_->dynamic_timeindex);
-    }
-    ScalarParamGuard(const ScalarParamGuard &) = delete;
-    ScalarParamGuard & operator=(const ScalarParamGuard &) = delete;
-  };
-
-  // True when a string value anywhere in plist names `name` as a whole identifier.
-  bool inputUsesName(const Teuchos::ParameterList & plist, const string & name) {
-    auto ident = [](char c) {
-      return (c>='a'&&c<='z') || (c>='A'&&c<='Z') || (c>='0'&&c<='9') || c=='_';
-    };
-    for (auto it = plist.begin(); it != plist.end(); ++it) {
-      if (plist.isSublist(it->first)) {
-        if (inputUsesName(plist.sublist(it->first), name)) return true;
-      }
-      else if (plist.entry(it).isType<string>()) {
-        const string & s = plist.entry(it).getValue<string>(nullptr);
-        for (size_t p = s.find(name); p != string::npos; p = s.find(name, p + 1)) {
-          const size_t q = p + name.size();
-          if ((p == 0 || !ident(s[p-1])) && (q == s.size() || !ident(s[q]))) return true;
-        }
-      }
-    }
-    return false;
-  }
-}
-
 // ========================================================================================
 /* given the parameters, solve the forward problem */
 // ========================================================================================

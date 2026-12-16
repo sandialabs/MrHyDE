@@ -24,9 +24,6 @@ void SolverManager<Node>::checkpointedAdjointModel(MrHyDE_OptVector & gradient, 
   // we hand it.  Each case below breaks one of those, so refuse rather than
   // return a gradient that is quietly wrong.
 
-  TEUCHOS_TEST_FOR_EXCEPTION(solver_type != "transient", std::runtime_error,
-    "Error: checkpointed adjoints require a transient solve.");
-
   TEUCHOS_TEST_FOR_EXCEPTION(setnames.size() != 1, std::runtime_error,
     "Error: checkpointed adjoints only support a single physics set.");
 
@@ -43,6 +40,9 @@ void SolverManager<Node>::checkpointedAdjointModel(MrHyDE_OptVector & gradient, 
   // checkpoint would not restore all of it
   TEUCHOS_TEST_FOR_EXCEPTION(multiscale_manager->subgridModels.size() > 0, std::runtime_error,
     "Error: checkpointed adjoints do not support subgrid models.");
+
+  TEUCHOS_TEST_FOR_EXCEPTION(forward_step_cut, std::runtime_error,
+    "Error: checkpointed adjoints require a fixed time step (no time step cuts).");
 
   // Count steps the way transientSolver's loop does.  Rounding
   // (final_time-initial_time)/deltat disagrees with it whenever deltat does not

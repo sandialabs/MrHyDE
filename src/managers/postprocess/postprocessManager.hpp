@@ -410,9 +410,11 @@ public:
    *
    * @param[in] muE    E-space vector (overlapped).
    * @param[in] scale  Scale factor (-1/eps for the 3D maxwell module).
+   * @param[in] control_block  Per block, whether its current is curl(<discretized parameter>).
    * @param[out] sens  Result (owned parameter map, overwritten).
    */
-  void computeControlTranspose(vector_RCP & muE, const ScalarT & scale, vector_RCP & sens);
+  void computeControlTranspose(vector_RCP & muE, const ScalarT & scale, const vector<bool> & control_block,
+                               vector_RCP & sens);
 
   /**
    * @brief AD-free gradient of the volume regularizations (explicit split adjoint), identified by name:
@@ -768,6 +770,8 @@ public:
   bool save_adjoint_solution = false; ///< Whether to write adjoint solutions.
   bool is_incremental = false; ///< When true, record() routes to incr_soln and skips objective/output side effects.
   bool is_incremental_adjoint = false; ///< When true, adjoint transient loop reads state from incr_soln.
+  bool soln_checkpointed = false; ///< The adjoint recomputes the state from checkpoints, so record() does not store soln.
+  bool incr_soln_checkpointed = false; ///< The second-order adjoint recomputes the tangent from checkpoints, so record() does not store incr_soln.
   
   vector<fluxResponse> fluxes; ///< Flux responses computed on boundaries.
   vector<vector<integratedQuantity>> integratedQuantities; ///< Integrated quantities for each block.

@@ -174,7 +174,7 @@ void PostprocessManager<Node>::record(vector<vector_RCP> &current_soln, const Sc
   }
 
   // Route storage: forward sweep -> soln, incremental forward sweep -> incr_soln.
-  if (save_solution) {
+  if (save_solution && !(is_incremental ? incr_soln_checkpointed : soln_checkpointed)) {
     auto & target = is_incremental ? incr_soln : soln;
     for (size_t set = 0; set < target.size(); ++set) {
       target[set]->store(current_soln[set], current_time, 0);

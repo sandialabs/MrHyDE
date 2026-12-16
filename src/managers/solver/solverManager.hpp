@@ -59,6 +59,28 @@ struct EdgeNullspaceOutputs {
   typename RefMaxwellData<Node>::LA_CoordMultiVector * row_coords = nullptr;  // reached rows take their mean DOF coordinate
 };
 
+// Settings of the fully explicit E/B split, read once by SolverManager::setupExplicitSplit.
+struct ExplicitSplitConfig {
+  bool adjoint = false;           // a gradient or Hv runs explicitSplitAdjoint; eps, mu and control_block are set
+  ScalarT eps = 1.0, mu = 1.0;    // permittivity and permeability, one constant over all blocks
+  ScalarT mass_tol = 0.0;         // tolerance and iteration limit of the iterative mass solves
+  int mass_maxit = 0;
+  bool operator_check = false;    // 'Solver: explicit adjoint operator check'
+  vector<bool> control_block;     // current x/y/z = curl(p)[x/y/z] on the block
+};
+
+// Revolve schedule and checkpoints of one checkpointed explicitSplitAdjoint call, set up and freed by that call.
+template<class Node>
+struct ExplicitRecomputeState {
+  typedef Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > vector_RCP;
+  std::unique_ptr<Revolve> schedule;
+  vector<vector_RCP> carried, stepped;    // [set]: state at the schedule's position, and one step past it
+  vector<vector<vector_RCP> > step_prev;  // [set][step]: step history for takeForwardStep
+  vector<vector<vector_RCP> > ckpt;       // [slot][set]
+  vector<ScalarT> ckpt_time;
+  ScalarT carried_time = 0.0;
+};
+
 /**
  * @class SolverManager
  * @brief Manages the setup, execution, and solution of steady and transient PDE systems.
@@ -103,6 +125,9 @@ public:
   /** @brief Completes solver setup after object construction */
   void completeSetup();
   
+  // True when the analysis type can call adjointModel or hessVec; reads the Analysis settings only.
+  bool adjointRequested() const;
+  
   /**
    * @brief Prepare structures for explicit mass matrix operations.
    */
@@ -113,6 +138,9 @@ public:
    * fixed-DOF flags used by matrixFreePCG, then call applyExplicitMassConstraints for each set.
    */
   void setupExplicitMassConstraints();
+  
+  // Fills explicit_cfg; with a gradient or Hv, throws once listing every input explicitSplitAdjoint cannot handle.
+  void setupExplicitSplit();
   
   /**
    * @brief Replace the fixed rows and columns of the assembled explicit mass of one set by the
@@ -149,6 +177,10 @@ public:
    */
   void setupDiscretizedParamMass();
   vector<bool> resolveParamRieszMetric();
+  // The deck key that sets the metric's blocks, quoted, for error messages.
+  string paramRieszBlocksKey() const;
+  // Throws when the explicit split adjoint's control or regularization acts outside the metric's blocks.
+  void checkExplicitControlBlocks() const;
   // P on the rows the metric reaches; when those are not every row, the control moves to them.
   // False when the analysis type never applies the metric, which is then not built.
   bool restrictParamMetric(matrix_RCP & P);
@@ -345,6 +377,13 @@ public:
    */
   void explicitSplitAdjoint(MrHyDE_OptVector & gradient);
 
+  // One forward step of the checkpointed explicit adjoint: u holds the state [set] of step j-1 (time t_prev) on entry, of step j on exit.
+  void explicitRecomputeStep(vector<vector_RCP> & u, const int j, const ScalarT t_prev, const ScalarT dt);
+
+  // State [set] and time of forward step n for explicitSplitAdjoint, called for n = N, ..., 1, once each. A stored state
+  // re-points u_n[set] at the stored vector; a recomputed one is copied into u_n[set].
+  void explicitForwardState(const size_t n, vector<vector_RCP> & u_n, ScalarT & t_n);
+
   /**
    * @brief x = deltat*b(0)*P M_set^{-1} P rhs, with the same mass operator as explicitSolver;
    *        P zeroes the fixed (Dirichlet) DOFs.
@@ -399,8 +438,9 @@ public:
    * @brief A coefficient (e.g. permittivity, permeability) as one numeric constant over all blocks
    *        (throws otherwise), as the explicit split adjoint and the E-only end terms of its objective need
    * @param[in] name Function name in the Functions list (default 1.0)
+   * @param[in,out] fail When given, a failure is appended to it as one line and 1 is returned instead of throwing
    */
-  ScalarT explicitSplitConstant(const string & name);
+  ScalarT explicitSplitConstant(const string & name, string * fail = nullptr);
 
   /** @brief Solve linearized state system */
   void stateSolve(vector<vector_RCP> &sol,const vector<vector_RCP> &forcing);
@@ -532,6 +572,8 @@ public:
 
   bool use_checkpointing;        // Use Revolve checkpointing for the transient adjoint
   bool explicit_gate_checked = false; // explicitSplitAdjoint has checked, at every step, that src_gate = 0 leaves no constant residual
+  ExplicitSplitConfig explicit_cfg;   // set by setupExplicitSplit when fully_explicit
+  ExplicitRecomputeState<Node> explicit_recompute; // empty outside a checkpointed explicitSplitAdjoint call
   int num_checkpoints;           // Checkpoint budget when use_checkpointing is true
   int num_forward_solves;        // Forward solves used by the last checkpointed gradient
   bool forward_step_cut = false; // True if the last forward sweep cut its time step
@@ -550,6 +592,7 @@ public:
   bool use_param_mass;           // Use parameter mass matrix
   bool src_gate_used = false;    // An input expression uses src_gate; checked on the first tangent sweep
   ParamRieszConfig param_riesz;  // metric config; see param_riesz/ParamRieszConfig.hpp
+  vector<bool> param_riesz_blocks; // blocks the metric integrates over, from resolveParamRieszMetric
   bool print_mass;           // print mass matrix and lumped mass
   
   bool averaged_loss = false;       // semi-implicit (averaged) loss term on one set

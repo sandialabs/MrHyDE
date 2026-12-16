@@ -153,6 +153,7 @@ void SolverManager<Node>::completeSetup() {
   if (fully_explicit) {
     this->setupExplicitMass();
     this->setupExplicitMassConstraints();
+    this->setupExplicitSplit();
   }
   
   if (print_mass) {
@@ -251,8 +252,57 @@ void SolverManager<Node>::completeSetup() {
     share_auxiliary_data(linalg->context_BndryL2);
   }
   
+  // Under checkpointing the adjoint drivers recompute the states and record() stores none, so refuse
+  // whatever reads stored states. Deck data only: every rank throws or none does.
+  if (use_checkpointing && !postproc.is_null() && this->adjointRequested()) {
+    const Teuchos::ParameterList & apl = settings->sublist("Analysis");
+    const string atype = apl.get<string>("analysis type");
+    auto flag = [](const Teuchos::ParameterList & pl, const string & key) {
+      return pl.isType<bool>(key) && pl.get<bool>(key);
+    };
+    string fail;
+    if (solver_type == "steady-state") {
+      fail += "\n  'Solver: solver: steady-state': the steady-state adjoint and Hessian read the stored states";
+    }
+    if ((atype == "ROL" || atype == "ROL2") && apl.isSublist(atype) && apl.sublist(atype).isSublist("General") &&
+        flag(apl.sublist(atype).sublist("General"), "Generate data")) {
+      fail += "\n  'Analysis: " + atype + ": General: Generate data' copies the stored forward states";
+    }
+    if ((atype == "UQ" || atype == "DCI") && apl.isSublist("UQ") && flag(apl.sublist("UQ"), "write solutions to text file")) {
+      fail += "\n  'Analysis: UQ: write solutions to text file' writes the stored forward states";
+    }
+    if (atype == "ROLStoch") {
+      fail += "\n  'Analysis: analysis type: ROLStoch' caches the stored forward states of every sample";
+    }
+    TEUCHOS_TEST_FOR_EXCEPTION(!fail.empty(), std::runtime_error,
+      "Error: 'Analysis: forward state recovery type: checkpointing' stores no forward states, "
+      "but these settings read them:" + fail);
+    postproc->soln_checkpointed = true;
+    postproc->incr_soln_checkpointed = true;
+  }
+
   debugger->print("**** Finished SolverManager::completeSetup()");
   
+}
+
+// ========================================================================================
+// ========================================================================================
+
+template<class Node>
+bool SolverManager<Node>::adjointRequested() const {
+  // const access, so no default is written into the deck
+  const Teuchos::ParameterList & deck = *settings;
+  if (!deck.isSublist("Analysis")) {
+    return false;
+  }
+  const Teuchos::ParameterList & apl = deck.sublist("Analysis");
+  const string atype = apl.isType<string>("analysis type") ? apl.get<string>("analysis type") : string("forward");
+  if (atype == "UQ" || atype == "DCI") {
+    return apl.isSublist("UQ") && apl.sublist("UQ").isType<bool>("compute adjoint") &&
+           apl.sublist("UQ").get<bool>("compute adjoint");
+  }
+  return atype == "adjoint" || atype == "forward+adjoint" || atype == "ROL" || atype == "ROL2" ||
+         atype == "ROLStoch" || atype == "hessian" || atype == "HDSA";
 }
 
 // ========================================================================================
@@ -1213,6 +1263,152 @@ void SolverManager<Node>::setupExplicitMassConstraints() {
 }
 
 // ========================================================================================
+// Deck data only, so every rank throws or none does.
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::setupExplicitSplit() {
+
+  debugger->print("**** Starting SolverManager::setupExplicitSplit()");
+
+  explicit_cfg = ExplicitSplitConfig();
+  explicit_cfg.mass_tol = linalg->linearTOL;
+  explicit_cfg.mass_maxit = linalg->maxLinearIters;
+  const Teuchos::ParameterList & solver_list = settings->sublist("Solver");
+  explicit_cfg.operator_check = solver_list.isParameter("explicit adjoint operator check") &&
+                                solver_list.get<bool>("explicit adjoint operator check");
+  explicit_cfg.adjoint = (solver_type == "transient" && !postproc.is_null() && this->adjointRequested());
+
+  // The second-order split adds the E-only end terms of its objective at the first and last time step
+  string keys;
+  if (explicit_split_second_order && !postproc.is_null()) {
+    if (postproc->write_frequency != 1) { keys += " write frequency = " + std::to_string(postproc->write_frequency); }
+    // compare with the defaults: PostprocessManager::setup has already added both keys to the list
+    if (postproc->record_start > -DBL_MAX) { keys += string(keys.empty() ? " " : ", ") + "record start time is set"; }
+    if (postproc->record_stop < DBL_MAX) { keys += string(keys.empty() ? " " : ", ") + "record stop time is set"; }
+  }
+  if (!keys.empty() && !explicit_cfg.adjoint && Comm->getRank() == 0) {
+    cout << "MrHyDE WARNING: explicit split second order assumes the objective is recorded at every time step, "
+         << "but in Postprocess" << keys << ". The objective then mixes the recorded steps with end terms at the "
+         << "first and last time step, and the explicit split adjoint gradient will not match it." << endl;
+  }
+
+  if (explicit_cfg.adjoint) {
+    string fail;
+    if (dimension != 3) {
+      fail += "\n  a 3D mesh (the 2D maxwell residual is not scaled by 1/eps)";
+    }
+    if (setnames.size() != 2) {
+      fail += "\n  exactly two physics sets (E, B)";
+    }
+    else {
+      for (size_t block=0; block<blocknames.size(); ++block) {
+        if (!(varlist[0][block].size() == 1 && varlist[0][block][0] == "E" &&
+              varlist[1][block].size() == 1 && varlist[1][block][0] == "B")) {
+          fail += "\n  set 0 = {E} and set 1 = {B} on block " + blocknames[block];
+        }
+        // The deck's boundary conditions on every block, as the worksets get them (STK meshes only)
+        bool neumann = false;
+        if (disc->var_bcs.size() > 1) {
+          for (const vector<string> & side_bcs : disc->var_bcs[1][block]) {
+            neumann = neumann || std::find(side_bcs.begin(), side_bcs.end(), "Neumann") != side_bcs.end();
+          }
+        }
+        if (neumann) {
+          fail += "\n  no Neumann (ABC) condition on B (block " + blocknames[block] + ")";
+        }
+      }
+    }
+    for (size_t set=0; set<setnames.size(); ++set) {
+      if (numstages[set] != 1 || maxnumstages[set] != 1) {
+        fail += "\n  a single-stage scheme in physics set " + setnames[set];
+      }
+      if (BDForder[set] != 1) {
+        fail += "\n  'transient BDF order: 1' in physics set " + setnames[set];
+      }
+      if (std::abs(butcher_A[set](0,0)) > 1.0e-14) {
+        fail += "\n  an explicit stage (Butcher A(0,0) = 0) in physics set " + setnames[set];
+      }
+    }
+
+    explicit_cfg.eps = this->explicitSplitConstant("permittivity", &fail);
+    explicit_cfg.mu = this->explicitSplitConstant("permeability", &fail);
+
+    if (params->discretized_param_names.size() != 1) {
+      fail += "\n  exactly one discretized parameter (the control), found " +
+              std::to_string(params->discretized_param_names.size());
+    }
+    else {
+      const string pname = params->discretized_param_names[0];
+      const size_t nfail = fail.size();
+      explicit_cfg.control_block = curlControlBlocks(settings->sublist("Functions"), blocknames, pname, &fail);
+      const vector<bool> & ctrl = explicit_cfg.control_block;
+      if (std::find(ctrl.begin(), ctrl.end(), true) == ctrl.end() && fail.size() == nfail) {
+        fail += "\n  'current x/y/z' = curl(" + pname + ")[x/y/z] on at least one block";
+      }
+    }
+    if (params->num_active_params > 0) {
+      fail += "\n  no active scalar parameters (the sweep gives them no gradient), found " +
+              std::to_string(params->num_active_params);
+    }
+
+    // The sweep needs dt M^{-1} as one fixed linear map; an iterative mass solve gives that only to its tolerance
+    bool iterative_mass = false;
+    for (size_t set=0; set<setnames.size(); ++set) {
+      iterative_mass = iterative_mass || assembler->matrix_free || use_custom_PCG || !linalg->context_L2[set]->use_direct;
+    }
+    if (!assembler->lump_mass && iterative_mass && explicit_cfg.mass_tol > 1.0e-12) {
+      std::ostringstream tol;
+      tol << explicit_cfg.mass_tol;
+      fail += "\n  'Solver: linear TOL' <= 1e-12 for the consistent-mass solves, got " + tol.str() +
+              " (or 'Solver: lump mass: true')";
+    }
+
+    if (!keys.empty()) {
+      fail += "\n  the objective recorded at every time step with 'explicit split second order', but in Postprocess" + keys;
+    }
+
+    // The sweep differentiates the EM energy of 'integrated control' objectives and the l2reg and curlreg terms
+    std::set<string> seen;
+    for (const objective & obj : postproc->objectives) {
+      if (!seen.insert(obj.name).second) { // one instance per block
+        continue;
+      }
+      if (obj.weight != 0.0 && obj.type != "integrated control") {
+        fail += "\n  type 'integrated control' (the EM energy) for every objective with a nonzero weight, but '" +
+                obj.name + "' has type '" + obj.type + "'";
+      }
+      for (const regularization & reg : obj.regularizations) {
+        if (reg.type != "integrated" || reg.location != "volume" || (reg.name != "l2reg" && reg.name != "curlreg")) {
+          fail += "\n  integrated volume regularizations named l2reg (0.5*|p|^2) or curlreg (0.5*|curl p|^2), not '" +
+                  obj.name + "/" + reg.name + "' (type " + reg.type + ", location " + reg.location + ")";
+        }
+      }
+    }
+
+    if (use_checkpointing) {
+      if (explicit_cfg.operator_check) {
+        fail += "\n  'explicit adjoint operator check: false' under checkpointing "
+                "('explicit adjoint operator check' reads the stored forward states)";
+      }
+      if (!multiscale_manager.is_null() && multiscale_manager->subgridModels.size() > 0) {
+        fail += "\n  no subgrid models under checkpointing";
+      }
+      if (num_checkpoints < 1) {
+        fail += "\n  'Analysis: number of checkpoints' >= 1";
+      }
+    }
+
+    TEUCHOS_TEST_FOR_EXCEPTION(!fail.empty(), std::runtime_error,
+      "Error: with 'fully explicit: true', a gradient or Hessian-vector product uses the adjoint of the 3D Maxwell "
+      "E/B split, which requires:" + fail);
+  }
+
+  debugger->print("**** Finished SolverManager::setupExplicitSplit()");
+
+}
+
+// ========================================================================================
 // Host flags marking which local elements of map are fixed (Dirichlet) DOFs of one set.
 // isFixedDOF is indexed by the spatial LID on the overlapped map (or the owned map if there
 // is none), so each GID is looked up there.
@@ -1327,10 +1523,10 @@ void SolverManager<Node>::setupDiscretizedParamMass() {
     diagParamMass_over = diagParamMass;
   }
   
-  vector<bool> include_block = this->resolveParamRieszMetric();
+  param_riesz_blocks = this->resolveParamRieszMetric();
   
   assembler->getParamMass(pmass, diagParamMass_over,
-                          param_riesz.l2_weight, param_riesz.semi_weight, include_block,
+                          param_riesz.l2_weight, param_riesz.semi_weight, param_riesz_blocks,
                           compute_matrix);
   
   if (linalg->getHaveOverlapped()) {
@@ -1354,6 +1550,12 @@ void SolverManager<Node>::setupDiscretizedParamMass() {
     paramMass = Teuchos::null;
     diagParamMass = Teuchos::null;
     return;
+  }
+  if (P != paramMass) {
+    params->control_blocks_key = this->paramRieszBlocksKey();
+    if (explicit_cfg.adjoint) {
+      this->checkExplicitControlBlocks();
+    }
   }
   
   Teuchos::RCP<MrHyDE_ParamRiesz> riesz;
@@ -1379,9 +1581,9 @@ void SolverManager<Node>::setupDiscretizedParamMass() {
   params->setParamMass(D, riesz);
   
   if (verbosity >= 5 && Comm->getRank() == 0) {
-    const auto nblocks_used = std::count(include_block.begin(), include_block.end(), true);
+    const auto nblocks_used = std::count(param_riesz_blocks.begin(), param_riesz_blocks.end(), true);
     std::cout << "[RieszMap] P = " << param_riesz.l2_weight << "*M + " << param_riesz.semi_weight
-              << "*S over " << nblocks_used << " of " << include_block.size() << " blocks, apply "
+              << "*S over " << nblocks_used << " of " << param_riesz_blocks.size() << " blocks, apply "
               << param_riesz.apply << ", dim " << paramMass->getGlobalNumRows()
               << (P != paramMass ? ", control rows " + std::to_string(P->getGlobalNumRows()) : "")
               << (param_riesz.drop_zeros ? ", -" + std::to_string(dropped_zeros) + " zeros" : "")
@@ -1572,6 +1774,58 @@ vector<bool> SolverManager<Node>::resolveParamRieszMetric() {
                              "Riesz map: a seminorm cannot be lumped; unset lump mass");
 
   return include_block;
+}
+
+// ========================================================================================
+// Type "regularizer" takes its blocks from the objectives that hold its terms.
+// ========================================================================================
+
+template<class Node>
+string SolverManager<Node>::paramRieszBlocksKey() const {
+  if (param_riesz.type != "regularizer") {
+    return "'Solver: Parameter Riesz map: blocks'";
+  }
+  std::set<string> names;
+  for (size_t r=0; r<postproc->objectives.size(); ++r) {
+    for (const regularization & reg : postproc->objectives[r].regularizations) {
+      if (reg.type == "integrated" && reg.weight != 0.0 && reg.location == "volume") {
+        names.insert(postproc->objectives[r].name);
+      }
+    }
+  }
+  string key;
+  for (const string & name : names) {
+    key += (key.empty() ? "" : " and ") + ("'Postprocess: Objective functions: " + name + ": blocks'");
+  }
+  return key;
+}
+
+// ========================================================================================
+// Deck data only, so every rank throws or none does.
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::checkExplicitControlBlocks() const {
+  string fail;
+  if (params->discretized_param_names.size() == 1) {
+    const string pname = params->discretized_param_names[0];
+    const vector<bool> & control = explicit_cfg.control_block;
+    for (size_t block=0; block<blocknames.size(); ++block) {
+      if (control[block] && !param_riesz_blocks[block]) {
+        fail += "\n  " + blocknames[block] + ": current = curl(" + pname + ")";
+      }
+    }
+  }
+  for (size_t r=0; r<postproc->objectives.size(); ++r) {
+    for (const regularization & reg : postproc->objectives[r].regularizations) {
+      if (reg.type == "integrated" && reg.weight != 0.0 && reg.location == "volume" && !param_riesz_blocks[reg.block]) {
+        fail += "\n  " + blocknames[reg.block] + ": regularization " + postproc->objectives[r].name + "/" + reg.name;
+      }
+    }
+  }
+  TEUCHOS_TEST_FOR_EXCEPTION(!fail.empty(), std::runtime_error,
+    "Error: the control lives on the Riesz map's blocks only, but the explicit split adjoint's gradient is "
+    "nonzero on these other blocks; list them in " + this->paramRieszBlocksKey() + ":" + fail);
 }
 
 //========================================================================

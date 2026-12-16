@@ -8,6 +8,8 @@
 
 #include "solverManager.hpp"
 #include "paramRieszUtil.hpp"
+#include "deckFunctions.hpp"
+#include "scopeGuards.hpp"
 
 #include <unordered_map>
 

@@ -1911,7 +1911,8 @@ void PostprocessManager<Node>::addEnergyEndTerm(const size_t & set, vector_RCP &
 // ========================================================================================
 
 template <class Node>
-void PostprocessManager<Node>::computeControlTranspose(vector_RCP & muE, const ScalarT & scale, vector_RCP & sens)
+void PostprocessManager<Node>::computeControlTranspose(vector_RCP & muE, const ScalarT & scale,
+                                                      const vector<bool> & control_block, vector_RCP & sens)
 {
   
   debugger->print(1, "******** Starting PostprocessManager::computeControlTranspose ...");
@@ -1924,32 +1925,6 @@ void PostprocessManager<Node>::computeControlTranspose(vector_RCP & muE, const S
   TEUCHOS_TEST_FOR_EXCEPTION(params->discretized_param_names.size() != 1, std::runtime_error,
                              "Error: the explicit split adjoint requires exactly one discretized parameter.");
   
-  // Control blocks: current = curl(<param>); any other use of the parameter in the current is unsupported
-  string pname = params->discretized_param_names[0];
-  auto nospace = [](string s) {
-    s.erase(std::remove(s.begin(), s.end(), ' '), s.end());
-    return s;
-  };
-  vector<bool> is_control(blocknames.size(), false);
-  vector<string> comps = {"x", "y", "z"};
-  for (size_t block=0; block<blocknames.size(); ++block) {
-    Teuchos::ParameterList & funcs = settings->sublist("Functions");
-    Teuchos::ParameterList fs = funcs.isSublist(blocknames[block]) ? funcs.sublist(blocknames[block]) : funcs;
-    size_t nmatch = 0, nuse = 0;
-    for (size_t c=0; c<comps.size(); ++c) {
-      string cur = nospace(fs.get<string>("current " + comps[c], "0.0"));
-      if (cur == "curl(" + pname + ")[" + comps[c] + "]") {
-        nmatch++;
-      }
-      if (cur.find(pname) != string::npos) {
-        nuse++;
-      }
-    }
-    TEUCHOS_TEST_FOR_EXCEPTION(nuse != nmatch || (nmatch != 0 && nmatch != comps.size()), std::runtime_error,
-                               "Error: the explicit split adjoint requires 'current x/y/z' = curl(" + pname + ")[x/y/z] wherever " + pname + " is used (block " + blocknames[block] + ").");
-    is_control[block] = (nmatch == comps.size());
-  }
-  
   vector_RCP p_over = linalg->getNewOverlappedParamVector();
   p_over->putScalar(0.0);
   
@@ -1959,7 +1934,7 @@ void PostprocessManager<Node>::computeControlTranspose(vector_RCP & muE, const S
   auto p_vec = Kokkos::subview(p_kv, Kokkos::ALL(), 0);
   
   for (size_t block=0; block<blocknames.size(); ++block) {
-    if (!is_control[block]) {
+    if (!control_block[block]) {
       continue;
     }
     auto wset = assembler->wkset[block];

@@ -705,6 +705,13 @@ int SolverManager<Node>::nonlinearSolver(const size_t & set, const size_t & stag
     }
   }
   
+  // Only rank 0 sets status, and every rank must cut the time step together
+  if (!is_adjoint) {
+    int gstatus = 0;
+    Teuchos::reduceAll(*Comm, Teuchos::REDUCE_MAX, 1, &status, &gstatus);
+    status = gstatus;
+  }
+  
   debugger->print(1, "******** Finished SolverManager::nonlinearSolver");
   
   return status;
@@ -831,14 +838,14 @@ int SolverManager<Node>::explicitSolver(const size_t & set, const size_t & stage
       current_res->scale(wt);
       if (assembler->matrix_free) {
         this->matrixFreePCG(set, current_res, current_du, diagMass[set],
-                            settings->sublist("Solver").get("linear TOL",1.0e-2),
-                            settings->sublist("Solver").get("max linear iters",100));
+                            explicit_cfg.mass_tol,
+                            explicit_cfg.mass_maxit);
       }
       else {
         if (use_custom_PCG) {
           this->PCG(set, explicitMass[set], current_res, current_du, diagMass[set],
-                    settings->sublist("Solver").get("linear TOL",1.0e-2),
-                    settings->sublist("Solver").get("max linear iters",100));
+                    explicit_cfg.mass_tol,
+                    explicit_cfg.mass_maxit);
         }
         else {
           linalg->linearSolverL2(set, explicitMass[set], current_res, current_du);
@@ -925,14 +932,14 @@ void SolverManager<Node>::applyExplicitMassInverse(const size_t & set, vector_RC
     rhs->scale(wt);
     if (assembler->matrix_free) {
       this->matrixFreePCG(set, rhs, x, diagMass[set],
-                          settings->sublist("Solver").get("linear TOL",1.0e-2),
-                          settings->sublist("Solver").get("max linear iters",100));
+                          explicit_cfg.mass_tol,
+                          explicit_cfg.mass_maxit);
     }
     else {
       if (use_custom_PCG) {
         this->PCG(set, explicitMass[set], rhs, x, diagMass[set],
-                  settings->sublist("Solver").get("linear TOL",1.0e-2),
-                  settings->sublist("Solver").get("max linear iters",100));
+                  explicit_cfg.mass_tol,
+                  explicit_cfg.mass_maxit);
       }
       else {
         linalg->linearSolverL2(set, explicitMass[set], rhs, x);
@@ -958,11 +965,10 @@ void SolverManager<Node>::applyExplicitMassInverse(const size_t & set, vector_RC
 // ========================================================================================
 
 template<class Node>
-ScalarT SolverManager<Node>::explicitSplitConstant(const string & name) {
+ScalarT SolverManager<Node>::explicitSplitConstant(const string & name, string * fail) {
   ScalarT val = 0.0;
   for (size_t block=0; block<blocknames.size(); ++block) {
-    Teuchos::ParameterList & funcs = settings->sublist("Functions");
-    Teuchos::ParameterList fs = funcs.isSublist(blocknames[block]) ? funcs.sublist(blocknames[block]) : funcs;
+    Teuchos::ParameterList fs = blockFunctions(settings->sublist("Functions"), blocknames[block]);
     string sval = fs.get<string>(name,"1.0");
     ScalarT bval = 0.0;
     size_t pos = 0;
@@ -972,13 +978,23 @@ ScalarT SolverManager<Node>::explicitSplitConstant(const string & name) {
     catch (...) {
       pos = 0;
     }
-    TEUCHOS_TEST_FOR_EXCEPTION(pos == 0 || sval.find_first_not_of(" ", pos) != string::npos, std::runtime_error,
-                               "Error: the explicit split adjoint and objective require '" + name + "' to be a numeric constant, got '" + sval + "' on " + blocknames[block]);
     if (block == 0) {
       val = bval;
     }
-    TEUCHOS_TEST_FOR_EXCEPTION(std::abs(bval-val) > 1.0e-12*std::abs(val), std::runtime_error,
-                               "Error: the explicit split adjoint and objective require '" + name + "' to be the same in every block.");
+    const bool numeric = (pos != 0 && sval.find_first_not_of(" ", pos) == string::npos);
+    string need;
+    if (!numeric) {
+      need = "'" + name + "' to be a numeric constant, got '" + sval + "' on " + blocknames[block];
+    }
+    else if (std::abs(bval-val) > 1.0e-12*std::abs(val)) {
+      need = "'" + name + "' to be the same in every block";
+    }
+    if (!need.empty() && fail != nullptr) {
+      *fail += "\n  " + need;
+      return 1.0;
+    }
+    TEUCHOS_TEST_FOR_EXCEPTION(!need.empty(), std::runtime_error,
+                               "Error: the explicit split adjoint and objective require " + need + (numeric ? "." : ""));
   }
   return val;
 }
@@ -1162,47 +1178,16 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
 
   // ---------------------------- checks ----------------------------
 
-  TEUCHOS_TEST_FOR_EXCEPTION(dimension != 3, std::runtime_error,
-                             "Error: the explicit adjoint requires a 3D mesh (the 2D maxwell residual is not scaled by 1/eps).");
-  TEUCHOS_TEST_FOR_EXCEPTION(setnames.size() != 2, std::runtime_error,
-                             "Error: the explicit adjoint requires exactly two physics sets (E, B).");
-  // Blocks with no elements on this rank only have a placeholder workset, which holds no variables or BCs
-  for (size_t block=0; block<assembler->wkset.size(); ++block) {
-    if (assembler->wkset[block]->isInitialized) {
-      auto & vlist = assembler->wkset[block]->set_varlist;
-      bool varsok = (vlist[0].size() == 1 && vlist[0][0] == "E" && vlist[1].size() == 1 && vlist[1][0] == "B");
-      TEUCHOS_TEST_FOR_EXCEPTION(!varsok, std::runtime_error,
-                                 "Error: the explicit adjoint requires set 0 = {E} and set 1 = {B}.");
-      break;
-    }
-  }
-  for (size_t set=0; set<setnames.size(); ++set) {
-    TEUCHOS_TEST_FOR_EXCEPTION(numstages[set] != 1 || maxnumstages[set] != 1, std::runtime_error,
-                               "Error: the explicit adjoint requires a single-stage scheme in each set.");
-    TEUCHOS_TEST_FOR_EXCEPTION(BDForder[set] != 1, std::runtime_error,
-                               "Error: the explicit adjoint requires 'transient BDF order: 1'.");
-    TEUCHOS_TEST_FOR_EXCEPTION(std::abs(butcher_A[set](0,0)) > 1.0e-14, std::runtime_error,
-                               "Error: the explicit adjoint requires an explicit stage (Butcher A(0,0) = 0).");
-  }
+  // setupExplicitSplit checked the input and read eps and mu only for the analysis types adjointRequested lists
+  TEUCHOS_TEST_FOR_EXCEPTION(!explicit_cfg.adjoint, std::runtime_error,
+                             "Error: the explicit split adjoint ran without its setup check; add this analysis type to SolverManager::adjointRequested.");
   // The forward builds M~_E on its first E solve; without it the sweep would use M_E
   TEUCHOS_TEST_FOR_EXCEPTION(averaged_loss && !averaged_loss_ready, std::runtime_error,
                              "Error: the explicit adjoint found the averaged loss on but its mass term not built.");
-  for (size_t block=0; block<assembler->wkset.size(); ++block) {
-    if (!assembler->wkset[block]->isInitialized) {
-      continue;
-    }
-    auto bcs = assembler->wkset[block]->set_var_bcs[1];
-    for (size_type i=0; i<bcs.extent(0); ++i) {
-      for (size_type j=0; j<bcs.extent(1); ++j) {
-        TEUCHOS_TEST_FOR_EXCEPTION(bcs(i,j) == "Neumann", std::runtime_error,
-                                   "Error: the explicit adjoint does not support Neumann (ABC) conditions on B.");
-      }
-    }
-  }
 
-  // eps and mu must be the same numeric constant in every block (C = K^T up to 1/(mu eps))
-  ScalarT eps = this->explicitSplitConstant("permittivity");
-  ScalarT mu = this->explicitSplitConstant("permeability");
+  // eps and mu are the same numeric constant in every block (C = K^T up to 1/(mu eps))
+  ScalarT eps = explicit_cfg.eps;
+  ScalarT mu = explicit_cfg.mu;
 
   // Second-order adjoint: the sweep runs on the tangent states
   bool incremental = postproc->is_incremental_adjoint;
@@ -1216,13 +1201,6 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
     TEUCHOS_TEST_FOR_EXCEPTION(use_restart, std::runtime_error,
                                "Error: the checkpointed explicit adjoint does not support a restart solution "
                                "(the forward sweep steps the restart vectors in place).");
-    TEUCHOS_TEST_FOR_EXCEPTION(settings->sublist("Solver").get<bool>("explicit adjoint operator check",false), std::runtime_error,
-                               "Error: 'explicit adjoint operator check' reads the stored forward states, so it does not "
-                               "work with 'forward state recovery type: checkpointing'.");
-    TEUCHOS_TEST_FOR_EXCEPTION(multiscale_manager->subgridModels.size() > 0, std::runtime_error,
-                               "Error: the checkpointed explicit adjoint does not support subgrid models.");
-    TEUCHOS_TEST_FOR_EXCEPTION(num_checkpoints < 1, std::runtime_error,
-                               "Error: 'Analysis: number of checkpoints' must be at least 1.");
     // Count the steps as the loop of transientSolver takes them
     const ScalarT timetol = final_time*1.0e-6;
     ScalarT step_time = initial_time;
@@ -1261,7 +1239,8 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
   };
 
   // Forward states (overlapped), adjoint vectors (owned) and mass-scaled adjoints (overlapped)
-  vector_RCP E_n = linalg->getNewOverlappedVector(0), B_n = linalg->getNewOverlappedVector(1);
+  vector<vector_RCP> u_n = {linalg->getNewOverlappedVector(0), linalg->getNewOverlappedVector(1)};
+  vector_RCP & E_n = u_n[0], & B_n = u_n[1];
   vector_RCP Ebar = linalg->getNewVector(0), Ebar_next = linalg->getNewVector(0);
   vector_RCP Bbar = linalg->getNewVector(1), Bbar_next = linalg->getNewVector(1);
   vector_RCP muE = linalg->getNewVector(0), muB = linalg->getNewVector(1);
@@ -1301,7 +1280,7 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
   //   objective:    <dJ/dE^n, E^n> + <dJ/dB^n, B^n> = 2 dt J_n  (J_n is quadratic; with the second-order
   //                 split the record at t_n holds B^{n-1}, so B^n reads B^{n-1} there for n > 0)
   // and, after the sweep, a tangent test of the whole adjoint (see below).
-  if (!incremental && settings->sublist("Solver").get<bool>("explicit adjoint operator check",false)) {
+  if (!incremental && explicit_cfg.operator_check) {
     // Random states are zero on fixed DOFs, like the forward states (rows of fixed DOFs are not
     // assembled consistently, see explicitSolver)
     auto randOver = [&](const size_t & set, vector_RCP & owned, vector_RCP & over) {
@@ -1342,7 +1321,7 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
       d_over->putScalar(0.0);
       d_over->doImport(*d, *(linalg->param_importer), Tpetra::INSERT);
       vector_RCP s = linalg->getNewParamVector();
-      postproc->computeControlTranspose(x1o, -1.0/eps, s);
+      postproc->computeControlTranspose(x1o, -1.0/eps, explicit_cfg.control_block, s);
       lhsF = dotp(s, d);
       this->explicitLinearResidual(0, zero_E_over, zero_B_over, resE, true, d_over);
       rhsF = dotp(x1, resE);
@@ -1589,30 +1568,27 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
   // state (forward_start_state), or for the tangent sweep from zero through setForwardStartState, as the
   // tangent forward starts. The recomputed steps repeat the forward operations in the same order, so the
   // states are the forward ones bit for bit.
-  std::unique_ptr<Revolve> schedule;
-  vector<vector_RCP> carried, stepped;    // [set]: state at the schedule's position, and one step past it
-  vector<vector<vector_RCP> > step_prev;  // [set][step]: step history for takeForwardStep
-  vector<vector<vector_RCP> > ckpt;       // [slot][set]
-  vector<ScalarT> ckpt_time;
-  ScalarT carried_time = initial_time;
+  ExplicitRecomputeState<Node> & rc = explicit_recompute;
+  rc = ExplicitRecomputeState<Node>();
+  rc.carried_time = initial_time;
   if (use_checkpointing) {
-    schedule = std::make_unique<Revolve>(static_cast<int>(numFwdSteps), num_checkpoints);
+    rc.schedule = std::make_unique<Revolve>(static_cast<int>(numFwdSteps), num_checkpoints);
     // Revolve keeps checkpoints at distinct steps 0..N-1, so more than N slots are never used
     const int num_slots = std::min(num_checkpoints, static_cast<int>(numFwdSteps));
-    ckpt.resize(num_slots);
-    ckpt_time.assign(num_slots, initial_time);
+    rc.ckpt.resize(num_slots);
+    rc.ckpt_time.assign(num_slots, initial_time);
     for (int slot=0; slot<num_slots; ++slot) {
       for (size_t set=0; set<setnames.size(); ++set) {
-        ckpt[slot].push_back(linalg->getNewOverlappedVector(set));
+        rc.ckpt[slot].push_back(linalg->getNewOverlappedVector(set));
       }
     }
     for (size_t set=0; set<setnames.size(); ++set) {
-      stepped.push_back(linalg->getNewOverlappedVector(set));
+      rc.stepped.push_back(linalg->getNewOverlappedVector(set));
       vector<vector_RCP> c_prev;
       for (int step=0; step<maxnumsteps[set]; ++step) {
         c_prev.push_back(linalg->getNewOverlappedVector(set));
       }
-      step_prev.push_back(c_prev);
+      rc.step_prev.push_back(c_prev);
     }
     if (incremental) {
       // The tangent sweep starts from zero (incrementalForwardModel), then gets the same start treatment
@@ -1620,96 +1596,22 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
       is_adjoint = false;
       current_time = initial_time;
       for (size_t set=0; set<setnames.size(); ++set) {
-        carried.push_back(linalg->getNewOverlappedVector(set));
-        carried[set]->putScalar(0.0);
+        rc.carried.push_back(linalg->getNewOverlappedVector(set));
+        rc.carried[set]->putScalar(0.0);
       }
-      this->setForwardStartState(carried);
+      this->setForwardStartState(rc.carried);
       is_adjoint = adj;
     }
     else {
       TEUCHOS_TEST_FOR_EXCEPTION(forward_start_state.size() != setnames.size(), std::runtime_error,
                                  "Error: the checkpointed explicit adjoint found no start state from a forward sweep.");
       for (size_t set=0; set<setnames.size(); ++set) {
-        carried.push_back(linalg->getNewOverlappedVector(set));
-        carried[set]->assign(*(forward_start_state[set]));
+        rc.carried.push_back(linalg->getNewOverlappedVector(set));
+        rc.carried[set]->assign(*(forward_start_state[set]));
       }
     }
     num_forward_solves = 0;
   }
-
-  // u holds the state of step k-1 (time t_from); on exit, the state of step k
-  auto recomputeStep = [&](vector<vector_RCP> & u, const ScalarT & t_from, const int & k) {
-    bool adj = is_adjoint;
-    is_adjoint = false;
-    current_time = t_from;
-    params->updateDynamicParams(k-1);
-    assembler->updateTimeStep(k-1);
-    int status = 0;
-    for (size_t set=0; set<u.size(); ++set) {
-      status += this->takeForwardStep(set, u, step_prev[set], k-1);
-    }
-    is_adjoint = adj;
-    TEUCHOS_TEST_FOR_EXCEPTION(status != 0, std::runtime_error,
-                               "Error: a forward step failed while the explicit adjoint recomputed it from a checkpoint.");
-    ++num_forward_solves;
-  };
-
-  auto forwardState = [&](const size_t & n, ScalarT & t_n) {
-    if (!use_checkpointing) {
-      extractState(0, E_n, n);
-      extractState(1, B_n, n);
-      t_n = soln_source[0]->getSpecificTime(store_index, n);
-      return;
-    }
-    while (true) {
-      const int prev_position = schedule->getRangeStart();
-      RevolveAction action = schedule->next();
-      if (action == RevolveAction::Advance) {
-        for (int k=prev_position+1; k<=schedule->getRangeStart(); ++k) {
-          recomputeStep(carried, carried_time, k);
-          carried_time += deltat;
-        }
-      }
-      else if (action == RevolveAction::Store) {
-        // next() has already claimed the slot, so the count points one past it
-        const int slot = schedule->getNumCheckpointsStored() - 1;
-        TEUCHOS_TEST_FOR_EXCEPTION(slot < 0 || slot >= static_cast<int>(ckpt.size()), std::runtime_error,
-                                   "Error: the Revolve schedule stored checkpoint " + std::to_string(slot) +
-                                   ", but the explicit adjoint has " + std::to_string(ckpt.size()) + " slots.");
-        for (size_t set=0; set<carried.size(); ++set) {
-          ckpt[slot][set]->assign(*(carried[set]));
-        }
-        ckpt_time[slot] = carried_time;
-      }
-      else if (action == RevolveAction::Restore) {
-        const int slot = schedule->getNumCheckpointsStored() - 1;
-        for (size_t set=0; set<carried.size(); ++set) {
-          carried[set]->assign(*(ckpt[slot][set]));
-        }
-        carried_time = ckpt_time[slot];
-      }
-      else if (action == RevolveAction::FirstReverse || action == RevolveAction::Reverse) {
-        // A reversal at range_start hands over step k = range_start + 1, one step past the carried state
-        const int k = schedule->getRangeStart() + 1;
-        TEUCHOS_TEST_FOR_EXCEPTION(k != static_cast<int>(n), std::runtime_error,
-                                   "Error: the Revolve schedule reversed step " + std::to_string(k) +
-                                   ", but the explicit adjoint needs step " + std::to_string(n) + ".");
-        for (size_t set=0; set<carried.size(); ++set) {
-          stepped[set]->assign(*(carried[set]));
-        }
-        recomputeStep(stepped, carried_time, k);
-        E_n->assign(*(stepped[0]));
-        B_n->assign(*(stepped[1]));
-        t_n = carried_time + deltat;
-        return;
-      }
-      else {
-        TEUCHOS_TEST_FOR_EXCEPTION(true, std::runtime_error,
-                                   "Error: the Revolve schedule stopped (status " + std::to_string(schedule->getStatus()) +
-                                   ") before the explicit adjoint reached step " + std::to_string(n) + ".");
-      }
-    }
-  };
 
   // ---------------------------- backward sweep ----------------------------
 
@@ -1752,7 +1654,7 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
     }
 
     ScalarT t_n = 0.0;
-    forwardState(n, t_n);
+    this->explicitForwardState(n, u_n, t_n);
 
     // The linear residual parts do not depend on time; t_n is the time of the forward step n -> n+1
     current_time = t_n;
@@ -1793,7 +1695,7 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
 
     // dJ/dp_{n-1} = -(1/eps) F^T mu_E^n + dt R'(p_{n-1}) (the record at t_n sees slot n-1)
     if (params->num_discretized_params > 0) {
-      postproc->computeControlTranspose(muE_over, -1.0/eps, sens);
+      postproc->computeControlTranspose(muE_over, -1.0/eps, explicit_cfg.control_block, sens);
       auto disc_grad = gradient.getField();
       vector_RCP curr_grad = gradient.haveDynamicField() ? disc_grad[n-1]->getVector() : disc_grad[0]->getVector();
       params->toControl(*sens, *curr_grad, true);
@@ -1841,7 +1743,7 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
   // Optional tangent test of the whole sweep: for random dp_k, propagate the linearized forward
   //   dE^{n+1} = dE^n + dt M_E^{-1} (r_E^lin(dE^n, dB^n) + r_E^lin(0, 0; dp_n)),  dB^{n+1} = dB^n + dt M_B^{-1} r_B(dE^{n+1})
   // and compare dJ = sum_n <dJ/dE^n, dE^n> + <dJ/dB^n, dB^n> with sum_k <g_k, dp_k>
-  if (!incremental && settings->sublist("Solver").get<bool>("explicit adjoint operator check",false) && params->num_discretized_params > 0) {
+  if (!incremental && explicit_cfg.operator_check && params->num_discretized_params > 0) {
     auto dotp = [](vector_RCP & a, vector_RCP & b) {
       Teuchos::Array<ScalarT> d(1);
       a->dot(*b, d);
@@ -1915,7 +1817,100 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
     }
   }
 
+  // Free the checkpoints before the next forward sweep
+  explicit_recompute = ExplicitRecomputeState<Node>();
+
   debugger->print(1, "******** Finished SolverManager::explicitSplitAdjoint");
+}
+
+// ========================================================================================
+// One recomputed forward step of the checkpointed explicit adjoint (see the declaration)
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::explicitRecomputeStep(vector<vector_RCP> & u, const int j, const ScalarT t_prev, const ScalarT dt) {
+  bool adj = is_adjoint;
+  is_adjoint = false;
+  current_time = t_prev;
+  deltat = dt;
+  params->updateDynamicParams(j-1);
+  assembler->updateTimeStep(j-1);
+  int status = 0;
+  for (size_t set=0; set<u.size(); ++set) {
+    status += this->takeForwardStep(set, u, explicit_recompute.step_prev[set], j-1);
+  }
+  is_adjoint = adj;
+  TEUCHOS_TEST_FOR_EXCEPTION(status != 0, std::runtime_error,
+                             "Error: a forward step failed while the explicit adjoint recomputed it from a checkpoint.");
+  ++num_forward_solves;
+}
+
+// ========================================================================================
+// Forward states of the explicit adjoint sweep (see the declaration)
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::explicitForwardState(const size_t n, vector<vector_RCP> & u_n, ScalarT & t_n) {
+  if (!use_checkpointing) {
+    auto & soln_source = postproc->is_incremental_adjoint ? postproc->incr_soln : postproc->soln;
+    int store_index = 0;
+    for (size_t set=0; set<u_n.size(); ++set) {
+      bool fnd = soln_source[set]->extract(u_n[set], n);
+      TEUCHOS_TEST_FOR_EXCEPTION(!fnd, std::runtime_error, "Error: MrHyDE was not able to find the forward solution for the explicit adjoint");
+    }
+    t_n = soln_source[0]->getSpecificTime(store_index, n);
+    return;
+  }
+  ExplicitRecomputeState<Node> & rc = explicit_recompute;
+  while (true) {
+    const int prev_position = rc.schedule->getRangeStart();
+    RevolveAction action = rc.schedule->next();
+    if (action == RevolveAction::Advance) {
+      for (int k=prev_position+1; k<=rc.schedule->getRangeStart(); ++k) {
+        this->explicitRecomputeStep(rc.carried, k, rc.carried_time, deltat);
+        rc.carried_time += deltat;
+      }
+    }
+    else if (action == RevolveAction::Store) {
+      // next() has already claimed the slot, so the count points one past it
+      const int slot = rc.schedule->getNumCheckpointsStored() - 1;
+      TEUCHOS_TEST_FOR_EXCEPTION(slot < 0 || slot >= static_cast<int>(rc.ckpt.size()), std::runtime_error,
+                                 "Error: the Revolve schedule stored checkpoint " + std::to_string(slot) +
+                                 ", but the explicit adjoint has " + std::to_string(rc.ckpt.size()) + " slots.");
+      for (size_t set=0; set<rc.carried.size(); ++set) {
+        rc.ckpt[slot][set]->assign(*(rc.carried[set]));
+      }
+      rc.ckpt_time[slot] = rc.carried_time;
+    }
+    else if (action == RevolveAction::Restore) {
+      const int slot = rc.schedule->getNumCheckpointsStored() - 1;
+      for (size_t set=0; set<rc.carried.size(); ++set) {
+        rc.carried[set]->assign(*(rc.ckpt[slot][set]));
+      }
+      rc.carried_time = rc.ckpt_time[slot];
+    }
+    else if (action == RevolveAction::FirstReverse || action == RevolveAction::Reverse) {
+      // A reversal at range_start hands over step k = range_start + 1, one step past the carried state
+      const int k = rc.schedule->getRangeStart() + 1;
+      TEUCHOS_TEST_FOR_EXCEPTION(k != static_cast<int>(n), std::runtime_error,
+                                 "Error: the Revolve schedule reversed step " + std::to_string(k) +
+                                 ", but the explicit adjoint needs step " + std::to_string(n) + ".");
+      for (size_t set=0; set<rc.carried.size(); ++set) {
+        rc.stepped[set]->assign(*(rc.carried[set]));
+      }
+      this->explicitRecomputeStep(rc.stepped, k, rc.carried_time, deltat);
+      for (size_t set=0; set<u_n.size(); ++set) {
+        u_n[set]->assign(*(rc.stepped[set]));
+      }
+      t_n = rc.carried_time + deltat;
+      return;
+    }
+    else {
+      TEUCHOS_TEST_FOR_EXCEPTION(true, std::runtime_error,
+                                 "Error: the Revolve schedule stopped (status " + std::to_string(rc.schedule->getStatus()) +
+                                 ") before the explicit adjoint reached step " + std::to_string(n) + ".");
+    }
+  }
 }
 
 // ========================================================================================
