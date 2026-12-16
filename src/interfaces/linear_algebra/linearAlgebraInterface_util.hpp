@@ -168,6 +168,16 @@ void LinearAlgebraInterface<Node>::startSweep(const bool adjoint) {
 // ========================================================================================
 
 template<class Node>
+void LinearAlgebraInterface<Node>::setSweepKind(const bool adjoint) {
+  for (size_t set=0; set<context.size(); ++set) {
+    context[set]->setSweepKind(adjoint);
+  }
+}
+
+// ========================================================================================
+// ========================================================================================
+
+template<class Node>
 void LinearAlgebraInterface<Node>::endSweep() {
   if (verbosity <= 0 || comm->getRank() != 0) return;
   for (size_t set=0; set<context.size(); ++set) {

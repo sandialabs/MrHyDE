@@ -73,6 +73,7 @@ void SolverManager<Node>::checkpointedAdjointModel(MrHyDE_OptVector & gradient, 
 
   params->sacadoizeParams(false);
   linalg->resetAllJacobian();
+  linalg->setSweepKind(false);
 
   // state at the schedule's current position, starting at u_0
   is_adjoint = false;
@@ -193,6 +194,7 @@ void SolverManager<Node>::checkpointedAdjointModel(MrHyDE_OptVector & gradient, 
       // reuse the forward matrix.
       linalg->resetJacobian();
       linalg->resetPrevJacobian();
+      linalg->setSweepKind(true);
 
       if (Comm->getRank() == 0 && verbosity > 1) {
         cout << endl << "**** Checkpointed adjoint step " << k
@@ -218,6 +220,7 @@ void SolverManager<Node>::checkpointedAdjointModel(MrHyDE_OptVector & gradient, 
       is_adjoint = false;
       linalg->resetJacobian();
       linalg->resetPrevJacobian();
+      linalg->setSweepKind(false);
     }
     else if (action == RevolveAction::Terminate) {
       done = true;
