@@ -332,10 +332,6 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
       over->assign(*owned);
     }
   };
-  auto extractState = [&](const size_t & set, vector_RCP & vec, const size_t & index) {
-    bool fnd = soln_source[set]->extract(vec, index);
-    TEUCHOS_TEST_FOR_EXCEPTION(!fnd, std::runtime_error, "Error: MrHyDE was not able to find the forward solution for the explicit adjoint");
-  };
 
   // Forward states (overlapped), adjoint vectors (owned) and mass-scaled adjoints (overlapped)
   vector<vector_RCP> u_n = {linalg->getNewOverlappedVector(0), linalg->getNewOverlappedVector(1)};
@@ -361,302 +357,8 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
     return (explicit_split_second_order && m == numFwdSteps) ? 0.5*deltat : deltat;
   };
 
-  // Optional checks ('explicit adjoint operator check: true' in Solver) of what the sweep relies on,
-  // run with the gradient only (the forward states and objective values belong to the first-order sweep).
-  // With random vectors x, y, d (and a, b in either set):
-  //   C = K^T:      -<r_B(x), y> = mu eps <x, r_E^lin(0, y)>
-  //   S symmetric:  <r_E^lin(x1, 0), x2> = <x1, r_E^lin(x2, 0)>
-  //   F^T:          <-(1/eps) F^T x, d> = <x, r_E^lin(0, 0; d)>
-  //   M symmetric:  <dt M^{-1} a, b> = <a, dt M^{-1} b>
-  //   CFL:          dt^2 lambda_max(M_E^{-1} K M_B^{-1} C)/(mu eps) <= 4 (symplectic Euler stability)
-  //   averaged loss: (M~_E - M_E) E^N vs -(dt/2) r_E^lin(E^N, 0) at the final state, which has reached the
-  //                 conductive region; they differ because M_c uses element averages of sigma/eps and the mass
-  //                 quadrature (Gauss-Lobatto when sparsified), while r_E has sigma at the residual's quadrature
-  //                 points
-  //   half step:    stored B^0 - B(0) = (dt/2) M_B^{-1} r_B(E^0) (second-order split only)
-  // With the stored forward states at n = N/2:
-  //   forward step: E^{n+1} - E^n = dt M_E^{-1} r_E(E^n, B^n; p_n),  B^{n+1} - B^n = dt M_B^{-1} r_B(E^{n+1})
-  //   objective:    <dJ/dE^n, E^n> + <dJ/dB^n, B^n> = 2 dt J_n  (J_n is quadratic; with the second-order
-  //                 split the record at t_n holds B^{n-1}, so B^n reads B^{n-1} there for n > 0)
-  // and, after the sweep, a tangent test of the whole adjoint (see below).
   if (!incremental && explicit_cfg.operator_check) {
-    // Random states are zero on fixed DOFs, like the forward states (rows of fixed DOFs are not
-    // assembled consistently, see explicitSolver)
-    auto randOver = [&](const size_t & set, vector_RCP & owned, vector_RCP & over) {
-      owned->randomize();
-      this->zeroExplicitFixedDOFs(set, owned);
-      toOverlapped(set, over, owned);
-    };
-    auto dotp = [](vector_RCP & a, vector_RCP & b) {
-      Teuchos::Array<ScalarT> d(1);
-      a->dot(*b, d);
-      return d[0];
-    };
-    vector_RCP x1 = linalg->getNewVector(0), x2 = linalg->getNewVector(0), y1 = linalg->getNewVector(1), y2 = linalg->getNewVector(1);
-    vector_RCP x1o = linalg->getNewOverlappedVector(0), x2o = linalg->getNewOverlappedVector(0);
-    vector_RCP y1o = linalg->getNewOverlappedVector(1), zero_E_over = linalg->getNewOverlappedVector(0);
-    zero_E_over->putScalar(0.0);
-    randOver(0, x1, x1o);
-    randOver(0, x2, x2o);
-    randOver(1, y1, y1o);
-    y2->randomize();
-    current_time = soln_source[0]->getSpecificTime(store_index, 0);
-    assembler->updateStage(0, current_time, deltat);
-
-    this->explicitLinearResidual(1, x1o, zero_B_over, resB);
-    ScalarT lhsC = -dotp(resB, y1);
-    this->explicitLinearResidual(0, zero_E_over, y1o, resE);
-    ScalarT rhsC = mu*eps*dotp(x1, resE);
-
-    this->explicitLinearResidual(0, x1o, zero_B_over, resE);
-    ScalarT lhsS = dotp(resE, x2);
-    this->explicitLinearResidual(0, x2o, zero_B_over, resE);
-    ScalarT rhsS = dotp(x1, resE);
-
-    ScalarT lhsF = 0.0, rhsF = 0.0;
-    if (params->num_discretized_params > 0) {
-      vector_RCP d = linalg->getNewParamVector(), d_over = linalg->getNewOverlappedParamVector();
-      d->randomize();
-      d_over->putScalar(0.0);
-      d_over->doImport(*d, *(linalg->param_importer), Tpetra::INSERT);
-      vector_RCP s = linalg->getNewParamVector();
-      postproc->computeControlTranspose(x1o, -1.0/eps, explicit_cfg.control_block, s);
-      lhsF = dotp(s, d);
-      this->explicitLinearResidual(0, zero_E_over, zero_B_over, resE, true, d_over);
-      rhsF = dotp(x1, resE);
-    }
-    
-    // CFL: power iteration on x <- -A_E r_E^lin(0, A_B r_B(x)) = dt^2/(mu eps) M_E^{-1} K M_B^{-1} C x
-    ScalarT lam = 0.0;
-    {
-      vector_RCP x = linalg->getNewVector(0), xo = linalg->getNewOverlappedVector(0);
-      vector_RCP y = linalg->getNewVector(1), yo = linalg->getNewOverlappedVector(1), z = linalg->getNewVector(0);
-      randOver(0, x, xo);
-      for (int it=0; it<300; ++it) {
-        Teuchos::Array<ScalarT> nx(1), nz(1);
-        x->norm2(nx);
-        this->explicitLinearResidual(1, xo, zero_B_over, resB);
-        this->applyExplicitMassInverse(1, resB, y);
-        toOverlapped(1, yo, y);
-        this->explicitLinearResidual(0, zero_E_over, yo, resE);
-        this->applyExplicitMassInverse(0, resE, z);
-        z->scale(-1.0);
-        z->norm2(nz);
-        lam = nz[0]/nx[0];
-        x->assign(*z);
-        x->scale(1.0/nz[0]);
-        toOverlapped(0, xo, x);
-      }
-    }
-
-    vector<ScalarT> lhsM(2), rhsM(2);
-    for (size_t set=0; set<2; ++set) {
-      vector_RCP a = (set == 0) ? x1 : y1, b = (set == 0) ? x2 : y2;
-      vector_RCP r = linalg->getNewVector(set), xa = linalg->getNewVector(set), xb = linalg->getNewVector(set);
-      r->assign(*a);
-      this->applyExplicitMassInverse(set, r, xa);
-      r->assign(*b);
-      this->applyExplicitMassInverse(set, r, xb);
-      lhsM[set] = dotp(xa, b);
-      rhsM[set] = dotp(a, xb);
-    }
-    // Averaged loss at the final state: (M~_E - M_E) E^N, with M_E from the mass apply with the loss
-    // weights switched off, against the loss term of the residual, -(dt/2) r_E^lin(E^N, 0). Fixed DOFs are
-    // zeroed in both (their rows are not used by the update).
-    bool checkLoss = averaged_loss && averaged_loss_set == 0 && averaged_loss_ready;
-    ScalarT lossDiff = 0.0, lossNorm = 0.0, lossMassNorm = 0.0;
-    if (checkLoss) {
-      vector_RCP Ef = linalg->getNewOverlappedVector(0);
-      extractState(0, Ef, numFwdSteps);
-      vector_RCP qo = linalg->getNewOverlappedVector(0), q0o = linalg->getNewOverlappedVector(0);
-      vector_RCP q = linalg->getNewVector(0), q0 = linalg->getNewVector(0);
-      assembler->updatePhysicsSet(0);  // the mass apply uses the current set's offsets
-      qo->putScalar(0.0);
-      assembler->applyMassMatrixFree(0, Ef, qo);
-      int loss_set = assembler->averaged_loss_set;
-      assembler->averaged_loss_set = -1;
-      q0o->putScalar(0.0);
-      assembler->applyMassMatrixFree(0, Ef, q0o);
-      assembler->averaged_loss_set = loss_set;
-      if (have_over) {
-        q->putScalar(0.0);
-        q0->putScalar(0.0);
-        linalg->exportVectorFromOverlapped(0, q, qo);
-        linalg->exportVectorFromOverlapped(0, q0, q0o);
-      }
-      else {
-        q->assign(*qo);
-        q0->assign(*q0o);
-      }
-      q->update(-1.0, *q0, 1.0);
-      this->explicitLinearResidual(0, Ef, zero_B_over, resE);
-      resE->scale(-0.5*deltat);
-      this->zeroExplicitFixedDOFs(0, q);
-      this->zeroExplicitFixedDOFs(0, resE);
-      Teuchos::Array<ScalarT> nrm(1);
-      q->norm2(nrm);
-      lossMassNorm = nrm[0];
-      resE->norm2(nrm);
-      lossNorm = nrm[0];
-      q->update(-1.0, *resE, 1.0);
-      q->norm2(nrm);
-      lossDiff = nrm[0];
-    }
-    // Initial half step (second-order split): stored B^0 = B(0) + (dt/2) M_B^{-1} r_B(E^0, B(0)) and stored
-    // E^0 = E(0), with E(0) and B(0) rebuilt from the initial conditions as transientSolver gets them
-    // (skipped on restart: setInitial then returns the restart vectors, which the forward has stepped in place)
-    ScalarT halfErr = 0.0, halfNorm = 0.0, initErrE = 0.0;
-    bool checkHalf = explicit_split_second_order && !use_restart;
-    if (checkHalf) {
-      bool adj = is_adjoint;
-      is_adjoint = false;
-      vector<vector_RCP> init = this->setInitial();
-      is_adjoint = adj;
-      if (usestrongDBCs) {
-        for (size_t set=0; set<2; ++set) {
-          assembler->updatePhysicsSet(set);
-          this->setDirichlet(set, init[set]);
-        }
-      }
-      vector_RCP E0 = linalg->getNewOverlappedVector(0), B0 = linalg->getNewOverlappedVector(1);
-      extractState(0, E0, 0);
-      extractState(1, B0, 0);
-      vector_RCP r = linalg->getNewVector(1), du = linalg->getNewVector(1);
-      this->explicitLinearResidual(1, E0, init[1], r, false);
-      this->applyExplicitMassInverse(1, r, du);
-      vector_RCP e = linalg->getNewVector(0), e0 = linalg->getNewVector(0);
-      vector_RCP b = linalg->getNewVector(1), b0 = linalg->getNewVector(1);
-      if (have_over) {
-        linalg->exportVectorFromOverlappedReplace(0, e, E0);
-        linalg->exportVectorFromOverlappedReplace(0, e0, init[0]);
-        linalg->exportVectorFromOverlappedReplace(1, b, B0);
-        linalg->exportVectorFromOverlappedReplace(1, b0, init[1]);
-      }
-      else {
-        e->assign(*E0);
-        e0->assign(*(init[0]));
-        b->assign(*B0);
-        b0->assign(*(init[1]));
-      }
-      Teuchos::Array<ScalarT> nrm(1);
-      e->update(-1.0, *e0, 1.0);
-      e->norm2(nrm);
-      initErrE = nrm[0];
-      b->update(-1.0, *b0, 1.0);
-      b->norm2(nrm);
-      halfNorm = nrm[0];
-      b->update(-0.5, *du, 1.0);
-      b->norm2(nrm);
-      halfErr = nrm[0];
-    }
-    // Forward step and objective at n = N/2
-    ScalarT stepErr[2] = {0.0, 0.0}, stepNorm[2] = {0.0, 0.0}, objCheck[2] = {0.0, 0.0};
-    {
-      size_t n = numFwdSteps/2;
-      vector_RCP En = linalg->getNewOverlappedVector(0), Bn = linalg->getNewOverlappedVector(1);
-      vector_RCP Enp = linalg->getNewOverlappedVector(0), Bnp = linalg->getNewOverlappedVector(1);
-      extractState(0, En, n);
-      extractState(1, Bn, n);
-      extractState(0, Enp, n+1);
-      extractState(1, Bnp, n+1);
-      current_time = soln_source[0]->getSpecificTime(store_index, n);
-      assembler->updateStage(0, current_time, deltat);
-      {
-        vector_RCP gE = linalg->getNewVector(0), gB = linalg->getNewVector(1);
-        vector_RCP Eo = linalg->getNewVector(0), Bo = linalg->getNewVector(1);
-        gE->putScalar(0.0);
-        gB->putScalar(0.0);
-        // The record at t_n pairs E^n with B^{n-1} with the second-order split (n > 0)
-        vector_RCP Bn_obj = Bn;
-        if (explicit_split_second_order && n > 0) {
-          Bn_obj = linalg->getNewOverlappedVector(1);
-          extractState(1, Bn_obj, n-1);
-        }
-        postproc->addEnergyObjectiveGradState(0, En, deltat*eps, gE);
-        postproc->addEnergyObjectiveGradState(1, Bn_obj, deltat/mu, gB);
-        if (have_over) {
-          linalg->exportVectorFromOverlappedReplace(0, Eo, En);
-          linalg->exportVectorFromOverlappedReplace(1, Bo, Bn_obj);
-        }
-        else {
-          Eo->assign(*En);
-          Bo->assign(*Bn_obj);
-        }
-        objCheck[0] = dotp(gE, Eo) + dotp(gB, Bo);
-        // The record at t_n also holds the regularization of slot n-1 (quadratic: <R'(p),p> = 2R(p))
-        if (params->num_discretized_params > 0 && n > 0) {
-          params->updateDynamicParams(n-1);
-          vector_RCP p_slot = params->getDiscretizedParamsOver();
-          vector_RCP gp = linalg->getNewParamVector(), p_owned = linalg->getNewParamVector();
-          gp->putScalar(0.0);
-          postproc->addRegularizationGradParam(p_slot, deltat, gp);
-          linalg->exportParamVectorFromOverlappedReplace(p_owned, p_slot);
-          objCheck[0] += dotp(gp, p_owned);
-        }
-        ScalarT lval = 0.0, gval = 0.0;
-        for (size_t r=0; r<postproc->objectives.size(); ++r) {
-          if (postproc->objectives[r].objective_values.size() > n) {
-            lval += postproc->objectives[r].objective_values[n];
-          }
-        }
-        Teuchos::reduceAll(*Comm, Teuchos::REDUCE_SUM, 1, &lval, &gval);
-        objCheck[1] = 2.0*deltat*gval;
-      }
-      for (size_t set=0; set<2; ++set) {
-        vector_RCP r = linalg->getNewVector(set), du = linalg->getNewVector(set);
-        vector_RCP diff = linalg->getNewVector(set), tmp = linalg->getNewVector(set);
-        if (set == 0) {
-          params->updateDynamicParams(n);
-          vector_RCP p_n;
-          if (params->num_discretized_params > 0) {
-            p_n = params->getDiscretizedParamsOver();
-          }
-          this->explicitLinearResidual(0, En, Bn, r, false, p_n);
-        }
-        else {
-          this->explicitLinearResidual(1, Enp, zero_B_over, r, false);
-        }
-        this->applyExplicitMassInverse(set, r, du);
-        vector_RCP a = (set == 0) ? Enp : Bnp, b = (set == 0) ? En : Bn;
-        if (have_over) {
-          linalg->exportVectorFromOverlappedReplace(set, diff, a);
-          linalg->exportVectorFromOverlappedReplace(set, tmp, b);
-        }
-        else {
-          diff->assign(*a);
-          tmp->assign(*b);
-        }
-        diff->update(-1.0, *tmp, 1.0);
-        Teuchos::Array<ScalarT> nrm(1);
-        diff->norm2(nrm);
-        stepNorm[set] = nrm[0];
-        diff->update(-1.0, *du, 1.0);
-        diff->norm2(nrm);
-        stepErr[set] = nrm[0];
-      }
-    }
-    if (Comm->getRank() == 0) {
-      auto rel = [](ScalarT a, ScalarT b) { return std::abs(a-b)/std::max(std::abs(a)+std::abs(b), 1.0e-300); };
-      cout.precision(10);
-      cout << endl << "[EXPLICIT-ADJOINT-CHECK] forward E step : |dE - dt M^-1 r_E| = " << stepErr[0] << "  |dE| = " << stepNorm[0] << endl;
-      cout << "[EXPLICIT-ADJOINT-CHECK] forward B step : |dB - dt M^-1 r_B| = " << stepErr[1] << "  |dB| = " << stepNorm[1] << endl;
-      if (checkHalf) {
-        cout << "[EXPLICIT-ADJOINT-CHECK] half step      : |B^0 - B(0) - (dt/2) M_B^-1 r_B(E^0)| = " << halfErr
-             << "  |B^0 - B(0)| = " << halfNorm << "  |E^0 - E(0)| = " << initErrE << endl;
-      }
-      cout << "[EXPLICIT-ADJOINT-CHECK] objective grad : " << objCheck[0] << "  " << objCheck[1] << "  rel diff " << rel(objCheck[0],objCheck[1]) << endl;
-      cout << "[EXPLICIT-ADJOINT-CHECK] CFL number     : " << lam << "  (stable iff <= 4)"
-           << (checkLoss ? "  (with M~_E)" : "") << endl;
-      if (checkLoss) {
-        cout << "[EXPLICIT-ADJOINT-CHECK] averaged loss: |(M~-M)E^N| = " << lossMassNorm << "  |(dt/2) r_E(E^N,0)| = "
-             << lossNorm << "  rel diff " << lossDiff/std::max(lossNorm, 1.0e-300) << "  (D vs S_res, not round-off)" << endl;
-      }
-      cout << "[EXPLICIT-ADJOINT-CHECK] C = K^T      : " << lhsC << "  " << rhsC << "  rel diff " << rel(lhsC,rhsC) << endl;
-      cout << "[EXPLICIT-ADJOINT-CHECK] S symmetric  : " << lhsS << "  " << rhsS << "  rel diff " << rel(lhsS,rhsS) << endl;
-      cout << "[EXPLICIT-ADJOINT-CHECK] F^T          : " << lhsF << "  " << rhsF << "  rel diff " << rel(lhsF,rhsF) << endl;
-      cout << "[EXPLICIT-ADJOINT-CHECK] M_E^-1 symm. : " << lhsM[0] << "  " << rhsM[0] << "  rel diff " << rel(lhsM[0],rhsM[0]) << endl;
-      cout << "[EXPLICIT-ADJOINT-CHECK] M_B^-1 symm. : " << lhsM[1] << "  " << rhsM[1] << "  rel diff " << rel(lhsM[1],rhsM[1]) << endl << endl;
-    }
+    this->checkExplicitAdjointOperators(numFwdSteps, resE, resB, zero_B_over);
   }
 
   // ---------------------------- forward states ----------------------------
@@ -718,29 +420,13 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
   // vanish at the step times t_N, ..., t_1 the sweep uses and at t_0, where the Hessian's tangent forward
   // (incrementalForwardModel, gate at 0) takes its first step and the half step. Otherwise the deck has a
   // term that depends on none of (E, B, p) without the gate (a source, nonzero boundary data), which would
-  // stay in r^lin and give a wrong derivative. Rows of fixed DOFs are left out: the mass solve drops them.
-  // The 1-norm, unlike the max norm, also turns a NaN entry into a failure.
+  // stay in r^lin and give a wrong derivative.
   const bool check_gate = !explicit_gate_checked;
   vector_RCP zero_E_gate;
   if (check_gate) {
     zero_E_gate = linalg->getNewOverlappedVector(0);
     zero_E_gate->putScalar(0.0);
   }
-  auto checkGate = [&](const ScalarT & t) {
-    for (size_t set=0; set<2; ++set) {
-      vector_RCP r0 = linalg->getNewVector(set);
-      this->explicitLinearResidual(set, zero_E_gate, zero_B_over, r0);
-      this->zeroExplicitFixedDOFs(set, r0);
-      Teuchos::Array<typename Teuchos::ScalarTraits<ScalarT>::magnitudeType> nrm(1);
-      r0->norm1(nrm);
-      std::stringstream msg;
-      msg << "Error: with src_gate = 0 the residual of physics set " << setnames[set]
-          << " at zero state and control is not zero (sum of |r| = " << nrm[0] << ", step from t = " << t
-          << "). A term that depends on none of the states and the control (a source, nonzero boundary data)"
-          << " is not multiplied by src_gate; the explicit adjoint would keep it and give a wrong derivative.";
-      TEUCHOS_TEST_FOR_EXCEPTION(!(nrm[0] == 0.0), std::runtime_error, msg.str());
-    }
-  };
 
   for (size_t timeiter=0; timeiter<numFwdSteps; ++timeiter) {
 
@@ -761,7 +447,7 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
     assembler->updateStage(0, current_time, deltat);
 
     if (check_gate) {
-      checkGate(current_time);
+      this->checkExplicitSourceGate(current_time, zero_E_gate, zero_B_over);
     }
 
     // Bbar^n = dJ/dB^n + Bbar^{n+1} - 1/(mu eps) r_B(mu_E^{n+1})
@@ -816,7 +502,7 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
     const ScalarT t_last = current_time;
     current_time = initial_time;
     assembler->updateStage(0, current_time, deltat);
-    checkGate(current_time);
+    this->checkExplicitSourceGate(current_time, zero_E_gate, zero_B_over);
     current_time = t_last;
     assembler->updateStage(0, current_time, deltat);
     explicit_gate_checked = true;
@@ -839,81 +525,8 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
          << "), states in storage " << stored[0] << " E, " << stored[1] << " B" << endl;
   }
 
-  // Optional tangent test of the whole sweep: for random dp_k, propagate the linearized forward
-  //   dE^{n+1} = dE^n + dt M_E^{-1} (r_E^lin(dE^n, dB^n) + r_E^lin(0, 0; dp_n)),  dB^{n+1} = dB^n + dt M_B^{-1} r_B(dE^{n+1})
-  // and compare dJ = sum_n <dJ/dE^n, dE^n> + <dJ/dB^n, dB^n> with sum_k <g_k, dp_k>
   if (!incremental && explicit_cfg.operator_check && params->num_discretized_params > 0) {
-    auto dotp = [](vector_RCP & a, vector_RCP & b) {
-      Teuchos::Array<ScalarT> d(1);
-      a->dot(*b, d);
-      return d[0];
-    };
-    auto disc_grad = gradient.getField();
-    vector_RCP dE = linalg->getNewVector(0), dB = linalg->getNewVector(1);
-    vector_RCP dE_over = linalg->getNewOverlappedVector(0), dB_over = linalg->getNewOverlappedVector(1);
-    vector_RCP zero_E_over = linalg->getNewOverlappedVector(0);
-    vector_RCP du = linalg->getNewVector(0), dub = linalg->getNewVector(1), tmpE = linalg->getNewVector(0);
-    vector_RCP gE = linalg->getNewVector(0), gB = linalg->getNewVector(1), dB_prev = linalg->getNewVector(1);
-    vector_RCP dp = linalg->getNewParamVector(), dp_over = linalg->getNewOverlappedParamVector();
-    dE->putScalar(0.0);
-    dB->putScalar(0.0);
-    dE_over->putScalar(0.0);
-    dB_over->putScalar(0.0);
-    zero_E_over->putScalar(0.0);
-    ScalarT dJ = 0.0, gdp = 0.0, dJabs = 0.0, gdpabs = 0.0;
-    for (size_t n=0; n<numFwdSteps; ++n) {
-      dp->randomize();
-      dp_over->putScalar(0.0);
-      dp_over->doImport(*dp, *(linalg->param_importer), Tpetra::INSERT);
-      vector_RCP gk = gradient.haveDynamicField() ? disc_grad[n]->getVector() : disc_grad[0]->getVector();
-      vector_RCP dpc = params->toControl(dp);
-      ScalarT gterm = dotp(gk, dpc);
-      gdp += gterm;
-      gdpabs += std::abs(gterm);
-
-      // Regularization of slot n: dJ += dt <R'(p_n), dp_n>
-      {
-        params->updateDynamicParams(n);
-        vector_RCP p_slot = params->getDiscretizedParamsOver();
-        vector_RCP gp = linalg->getNewParamVector();
-        gp->putScalar(0.0);
-        postproc->addRegularizationGradParam(p_slot, deltat, gp);
-        ScalarT rterm = dotp(gp, dp);
-        dJ += rterm;
-        dJabs += std::abs(rterm);
-      }
-
-      current_time = soln_source[0]->getSpecificTime(store_index, n);
-      assembler->updateStage(0, current_time, deltat);
-      this->explicitLinearResidual(0, dE_over, dB_over, resE);
-      this->explicitLinearResidual(0, zero_E_over, zero_B_over, tmpE, true, dp_over);
-      resE->update(1.0, *tmpE, 1.0);
-      this->applyExplicitMassInverse(0, resE, du);
-      dE->update(1.0, *du, 1.0);
-      toOverlapped(0, dE_over, dE);
-      this->explicitLinearResidual(1, dE_over, zero_B_over, resB);
-      this->applyExplicitMassInverse(1, resB, dub);
-      dB_prev->assign(*dB);
-      dB->update(1.0, *dub, 1.0);
-      toOverlapped(1, dB_over, dB);
-
-      // The record at t_{n+1}: E^{n+1} with B^{n+1}, or with B^n (tangent dB^n) with the second-order split
-      extractState(0, E_n, n+1);
-      extractState(1, B_n, explicit_split_second_order ? n : n+1);
-      gE->putScalar(0.0);
-      gB->putScalar(0.0);
-      postproc->addEnergyObjectiveGradState(0, E_n, wE(n+1)*eps, gE);
-      postproc->addEnergyObjectiveGradState(1, B_n, deltat/mu, gB);
-      ScalarT jterm = dotp(gE, dE) + dotp(gB, explicit_split_second_order ? dB_prev : dB);
-      dJ += jterm;
-      dJabs += std::abs(jterm);
-    }
-    if (Comm->getRank() == 0) {
-      cout.precision(10);
-      cout << endl << "[EXPLICIT-ADJOINT-CHECK] tangent test: dJ = " << dJ << "  sum_k <g_k,dp_k> = " << gdp
-           << "  rel diff " << std::abs(dJ-gdp)/std::max(std::abs(dJ)+std::abs(gdp),1.0e-300)
-           << "  (sum|terms|: " << dJabs << ", " << gdpabs << ")" << endl << endl;
-    }
+    this->checkExplicitAdjointTangent(gradient, numFwdSteps, resE, resB, zero_B_over);
   }
 
   // Free the checkpoints before the next forward sweep

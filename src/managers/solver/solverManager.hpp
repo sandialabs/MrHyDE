@@ -384,6 +384,16 @@ public:
   // re-points u_n[set] at the stored vector; a recomputed one is copied into u_n[set].
   void explicitForwardState(const size_t n, vector<vector_RCP> & u_n, ScalarT & t_n);
 
+  // Prints the operator checks ('explicit adjoint operator check: true') explicitSplitAdjoint runs before the sweep of a gradient.
+  void checkExplicitAdjointOperators(const size_t numFwdSteps, vector_RCP & resE, vector_RCP & resB, vector_RCP & zero_B_over);
+
+  // Prints the tangent test of the gradient explicitSplitAdjoint has just computed (same switch, discretized control only).
+  void checkExplicitAdjointTangent(MrHyDE_OptVector & gradient, const size_t numFwdSteps,
+                                   vector_RCP & resE, vector_RCP & resB, vector_RCP & zero_B_over);
+
+  // Throws if, with src_gate = 0, a set's residual at zero state and control is not zero at the current stage (time t).
+  void checkExplicitSourceGate(const ScalarT & t, vector_RCP & zero_E_gate, vector_RCP & zero_B_over);
+
   /**
    * @brief x = deltat*b(0)*P M_set^{-1} P rhs, with the same mass operator as explicitSolver;
    *        P zeroes the fixed (Dirichlet) DOFs.
