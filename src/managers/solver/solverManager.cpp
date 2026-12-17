@@ -21,6 +21,7 @@ using namespace MrHyDE;
 #include "solverManager_setup.hpp"
 #include "solverManager_paramRiesz.hpp"
 #include "solverManager_solvers.hpp"
+#include "solverManager_explicitSplit.hpp"
 #include "solverManager_util.hpp"
 
 // Explicit template instantiations
