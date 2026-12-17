@@ -1741,6 +1741,308 @@ PostprocessManager<Node>::computeDiscreteSensitivities(vector<vector_RCP> &u,
 
 
 // ========================================================================================
+// Expression walk and value probe of the explicit split objectives and regularizations
+// ========================================================================================
+
+template <class Node>
+string PostprocessManager<Node>::checkExplicitForms(vector_RCP & E_over, vector_RCP & B_over, vector_RCP & p_over,
+                                                   const ScalarT & eps, const ScalarT & mu, const bool & adjoint,
+                                                   const bool & print)
+{
+  
+  debugger->print(1, "******** Starting PostprocessManager::checkExplicitForms ...");
+  
+  typedef typename Node::device_type LA_device;
+  typedef typename Node::execution_space LA_exec;
+  bool data_avail = Kokkos::SpaceAccessibility<LA_exec, AssemblyDevice::memory_space>::accessible;
+  TEUCHOS_TEST_FOR_EXCEPTION(!data_avail, std::runtime_error,
+                             "Error: checkExplicitForms requires the LA and assembly devices to share memory.");
+  explicit_forms_checked = true;
+  
+  typedef Kokkos::View<ScalarT*,AssemblyDevice> SliceT;
+  auto slice = [](vector_RCP & v) {
+    auto kv = v->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
+    return SliceT(Kokkos::subview(kv, Kokkos::ALL(), 0));
+  };
+  vector_RCP E0 = linalg->getNewOverlappedVector(0), B0 = linalg->getNewOverlappedVector(1);
+  E0->putScalar(0.0);
+  B0->putScalar(0.0);
+  SliceT E_v = slice(E_over), B_v = slice(B_over), E0_v = slice(E0), B0_v = slice(B0), P_v, P0_v, D_v;
+  const bool have_params = (params->num_discretized_params > 0);
+  if (have_params) {
+    vector_RCP P = params->getDiscretizedParamsOver(), P0 = linalg->getNewOverlappedParamVector();
+    P0->putScalar(0.0);
+    P_v = slice(P);
+    P0_v = slice(P0);
+    D_v = Teuchos::is_null(p_over) ? P0_v : slice(p_over);
+  }
+  
+  const ScalarT tol = 1.0e-12, inf = std::numeric_limits<ScalarT>::infinity();
+  const int nrank = Comm->getSize(), rank = Comm->getRank();
+  const string pname = params->discretized_param_names.empty() ? "p" : params->discretized_param_names[0];
+  
+  vector<string> names, keys;
+  for (size_t r = 0; r < objectives.size(); ++r) {
+    if (objectives[r].type == "integrated control" && objectives[r].weight != 0.0 &&
+        std::find(names.begin(), names.end(), objectives[r].name) == names.end()) {
+      names.push_back(objectives[r].name);
+    }
+    for (size_t g = 0; adjoint && g < objectives[r].regularizations.size(); ++g) {
+      const regularization & reg = objectives[r].regularizations[g];
+      const string key = objectives[r].name + "/" + reg.name;
+      if (reg.weight != 0.0 && (reg.name == "l2reg" || reg.name == "curlreg") &&
+          std::find(keys.begin(), keys.end(), key) == keys.end()) {
+        keys.push_back(key);
+      }
+    }
+  }
+  const size_t nn = names.size(), nk = keys.size();
+  // Per name: failing rank, degree in E and in B, rel diff of each part; per key: failing rank, rel diff
+  vector<ScalarT> local(5*nn + 2*nk, 0.0), global(5*nn + 2*nk, 0.0);
+  vector<string> lines(nn + nk);
+  for (size_t n = 0; n < nn; ++n) {
+    local[5*n+1] = -1.0;
+    local[5*n+2] = -1.0;
+  }
+  
+  auto evalAt = [&](const size_t & block, const size_t & grp, const string & fname, SliceT e, SliceT b, SliceT p) {
+    assembler->performGather(0, block, grp, e, 0, 0);
+    assembler->performGather(1, block, grp, b, 0, 0);
+    if (have_params) {
+      assembler->performGather(0, block, grp, p, 4, 0);
+    }
+    assembler->updateWorkset(block, grp, 0, 0, true);
+    return assembler->function_managers[block]->evaluate(fname, "ip");
+  };
+  auto copyOf = [&](Vista<ScalarT> f, const size_type & numelem, const size_type & numip) {
+    View_Sc2 c("explicit forms f(0)", numelem, numip);
+    parallel_for("explicit forms copy", RangePolicy<AssemblyExec>(0,numelem), MRHYDE_LAMBDA (const int elem ) {
+      for (size_type pt=0; pt<numip; ++pt) {
+        c(elem,pt) = f(elem,pt);
+      }
+    });
+    return c;
+  };
+  // Largest |f - f0 - 0.5 c |u|^2| / (|f - f0| + 0.5 c |u|^2) over the group, u = sum_j u_j basis_j
+  auto maxRel = [&](CompressedView<View_Sc4> basis, LIDView LIDs, Kokkos::View<int**,AssemblyDevice> off, SliceT u,
+                    const ScalarT c, Vista<ScalarT> f, View_Sc2 f0) {
+    size_type numdof = basis.extent(1), numip = basis.extent(2), dim = basis.extent(3);
+    ScalarT m = 0.0;
+    parallel_reduce("explicit forms probe", RangePolicy<AssemblyExec>(0,LIDs.extent(0)),
+                    MRHYDE_LAMBDA (const int elem, ScalarT & lm) {
+      for (size_type pt=0; pt<numip; ++pt) {
+        ScalarT v[3] = {0.0, 0.0, 0.0};
+        for (size_type j=0; j<numdof; ++j) {
+          ScalarT uj = u(LIDs(elem,off(0,j)));
+          for (size_type d=0; d<dim; ++d) {
+            v[d] += uj*basis(elem,j,pt,d);
+          }
+        }
+        ScalarT ref = 0.0;
+        for (size_type d=0; d<dim; ++d) {
+          ref += 0.5*c*v[d]*v[d];
+        }
+        ScalarT dif = Kokkos::abs(f(elem,pt) - f0(elem,pt) - ref);
+        ScalarT den = Kokkos::abs(f(elem,pt) - f0(elem,pt)) + Kokkos::abs(ref);
+        ScalarT rel = den > 0.0 ? dif/den : (dif == 0.0 ? 0.0 : inf);
+        rel = (rel == rel) ? rel : inf;
+        lm = rel > lm ? rel : lm;
+      }
+    }, Kokkos::Max<ScalarT>(m));
+    return m;
+  };
+  
+  const vector<vector<string> > eb = {{"E[x]", "E[y]", "E[z]"}, {"B[x]", "B[y]", "B[z]"}};
+  const vector<string> eb_inputs = {"E[x]", "E[y]", "E[z]", "B[x]", "B[y]", "B[z]", "x", "y", "z"};
+  for (size_t r = 0; r < objectives.size(); ++r) {
+    const size_t n = std::find(names.begin(), names.end(), objectives[r].name) - names.begin();
+    const size_t block = objectives[r].block;
+    if (n == nn || objectives[r].type != "integrated control" || assembler->groups[block].size() == 0) {
+      continue;
+    }
+    const string & name = objectives[r].name;
+    FunctionInputs in = assembler->function_managers[block]->inputs(name, "ip", eb);
+    string leaf;
+    for (const string & l : in.leaves) {
+      if (leaf.empty() && std::find(eb_inputs.begin(), eb_inputs.end(), l) == eb_inputs.end()) {
+        leaf = l;
+      }
+    }
+    string line;
+    if (!leaf.empty()) {
+      line = "\n  objectives that read only E[x/y/z], B[x/y/z], x, y, z and constants, but '" + name + "' reads '" +
+             leaf + "'";
+    }
+    else if (!in.nonpoly.empty()) {
+      line = "\n  objectives that are sums of products of E[x/y/z] and B[x/y/z] with coefficients free of them, but '" +
+             name + "' applies '" + in.nonpoly + "' to E or B";
+    }
+    else if (in.degree[0] > 2 || in.degree[1] > 2) {
+      const size_t s = in.degree[0] > 2 ? 0 : 1;
+      line = "\n  objectives at most quadratic in E and in B with no product of E and B, but '" + name +
+             "' has degree " + std::to_string(in.degree[s]) + " in " + (s == 0 ? "E" : "B");
+    }
+    else if (in.cross) {
+      line = "\n  objectives at most quadratic in E and in B with no product of E and B, but '" + name +
+             "' multiplies E by B";
+    }
+    if (lines[n].empty()) {
+      lines[n] = line;
+    }
+    for (size_t s = 0; s < 2; ++s) {
+      local[5*n+1+s] = std::max(local[5*n+1+s], in.degree[s] < 0 ? 99.0 : (ScalarT)in.degree[s]);
+    }
+    
+    auto wset = assembler->wkset[block];
+    for (size_t grp = 0; grp < assembler->groups[block].size(); ++grp) {
+      auto LIDs = assembler->groups[block][grp]->LIDs;
+      Vista<ScalarT> f = evalAt(block, grp, name, E0_v, B0_v, P_v);
+      View_Sc2 f0 = copyOf(f, LIDs[0].extent(0), wset->numip);
+      Vista<ScalarT> fE = evalAt(block, grp, name, E_v, B0_v, P_v);
+      local[5*n+3] = std::max(local[5*n+3], maxRel(wset->basis[wset->set_usebasis[0][0]], LIDs[0],
+                                                   wset->set_offsets[0], E_v, eps, fE, f0));
+      if (adjoint) {
+        Vista<ScalarT> fB = evalAt(block, grp, name, E0_v, B_v, P_v);
+        local[5*n+4] = std::max(local[5*n+4], maxRel(wset->basis[wset->set_usebasis[1][0]], LIDs[1],
+                                                     wset->set_offsets[1], B_v, 1.0/mu, fB, f0));
+      }
+    }
+  }
+  
+  for (size_t r = 0; r < objectives.size(); ++r) {
+    const size_t block = objectives[r].block;
+    if (assembler->groups[block].size() == 0) {
+      continue;
+    }
+    for (size_t g = 0; g < objectives[r].regularizations.size(); ++g) {
+      const regularization & reg = objectives[r].regularizations[g];
+      const string key = objectives[r].name + "/" + reg.name;
+      const size_t k = std::find(keys.begin(), keys.end(), key) - keys.begin();
+      if (k == nk || reg.weight == 0.0) {
+        continue;
+      }
+      const bool curl = (reg.name == "curlreg");
+      const string field = curl ? "curl(" + pname + ")" : pname;
+      FunctionInputs in = assembler->function_managers[block]->inputs(reg.name, "ip",
+                                                                     {{field + "[x]", field + "[y]", field + "[z]"}});
+      const vector<string> inputs = {field + "[x]", field + "[y]", field + "[z]", "x", "y", "z"};
+      string leaf;
+      for (const string & l : in.leaves) {
+        if (leaf.empty() && std::find(inputs.begin(), inputs.end(), l) == inputs.end()) {
+          leaf = l;
+        }
+      }
+      string line;
+      if (!leaf.empty()) {
+        line = "\n  regularizations that read only " + pname + "[x/y/z] (l2reg) or curl(" + pname +
+               ")[x/y/z] (curlreg), x, y, z and constants, but '" + key + "' reads '" + leaf + "'";
+      }
+      else if (!in.nonpoly.empty()) {
+        line = "\n  regularizations that are sums of products of " + pname + "[x/y/z] (l2reg) or curl(" + pname +
+               ")[x/y/z] (curlreg) with coefficients free of them, but '" + key + "' applies '" + in.nonpoly +
+               "' to " + field;
+      }
+      else if (in.degree[0] > 2) {
+        line = "\n  regularizations at most quadratic in " + pname + " (l2reg) or curl(" + pname + ") (curlreg), but '" +
+               key + "' has degree " + std::to_string(in.degree[0]) + " in " + field;
+      }
+      if (lines[nn+k].empty()) {
+        lines[nn+k] = line;
+      }
+      
+      auto wset = assembler->wkset[block];
+      const int pb = wset->paramusebasis[0];
+      for (size_t grp = 0; grp < assembler->groups[block].size(); ++grp) {
+        auto pLIDs = assembler->groups[block][grp]->paramLIDs;
+        Vista<ScalarT> f = evalAt(block, grp, reg.name, E0_v, B0_v, P0_v);
+        View_Sc2 r0 = copyOf(f, pLIDs.extent(0), wset->numip);
+        Vista<ScalarT> rd = evalAt(block, grp, reg.name, E0_v, B0_v, D_v);
+        local[5*nn+2*k+1] = std::max(local[5*nn+2*k+1],
+                                     maxRel(curl ? wset->basis_curl[pb] : wset->basis[pb], pLIDs,
+                                            wset->paramoffsets, D_v, 1.0, rd, r0));
+      }
+    }
+  }
+  
+  for (size_t i = 0; i < nn + nk; ++i) {
+    local[i < nn ? 5*i : 5*nn+2*(i-nn)] = lines[i].empty() ? 0.0 : (ScalarT)(nrank - rank);
+  }
+  if (!local.empty()) {
+    Teuchos::reduceAll(*Comm, Teuchos::REDUCE_MAX, (int)local.size(), local.data(), global.data());
+  }
+  // The lowest rank that found a line sends it, so every rank throws the same message
+  for (size_t i = 0; adjoint && i < nn + nk; ++i) {
+    const ScalarT code = global[i < nn ? 5*i : 5*nn+2*(i-nn)];
+    if (code > 0.0) {
+      const int root = nrank - (int)code;
+      int len = (int)lines[i].size();
+      Teuchos::broadcast(*Comm, root, 1, &len);
+      vector<char> buf(lines[i].begin(), lines[i].end());
+      buf.resize(len);
+      Teuchos::broadcast(*Comm, root, len, buf.data());
+      lines[i].assign(buf.begin(), buf.end());
+    }
+  }
+  
+  auto sci = [](const ScalarT & v) {
+    std::ostringstream ss;
+    ss << std::scientific << std::setprecision(1) << v;
+    return ss.str();
+  };
+  string fail;
+  for (size_t n = 0; n < nn; ++n) {
+    const bool walked = (global[5*n] == 0.0);
+    ExplicitPart part[2] = {ExplicitPart::Other, ExplicitPart::Other};
+    string clause;
+    for (size_t s = 0; s < (adjoint ? 2 : 1); ++s) {
+      const ScalarT deg = global[5*n+1+s], rel = global[5*n+3+s];
+      // Without the adjoint only the E part is used: only a defect in a term with E (degree -1) counts
+      const bool ok = adjoint ? walked : deg <= 2.0;
+      part[s] = (ok && rel <= tol) ? ExplicitPart::Energy : (deg == 0.0 ? ExplicitPart::Zero : ExplicitPart::Other);
+      clause += string(s == 0 ? "E" : "; B") + " part " +
+                (part[s] == ExplicitPart::Energy ? "energy, rel diff " + sci(rel) :
+                 part[s] == ExplicitPart::Zero ? string("zero") : "other, rel diff " + sci(rel));
+    }
+    for (size_t r = 0; r < objectives.size(); ++r) {
+      if (objectives[r].name == names[n]) {
+        objectives[r].explicit_part[0] = part[0];
+        objectives[r].explicit_part[1] = part[1];
+      }
+    }
+    if (print) {
+      cout << "[EXPLICIT-FORMS] objective '" << names[n] << "': " << clause << endl;
+    }
+    if (adjoint && !walked) {
+      fail += lines[n];
+    }
+    else if (adjoint && (part[0] != ExplicitPart::Energy || part[1] != ExplicitPart::Energy)) {
+      fail += "\n  the EM energy 0.5*permittivity*|E|^2 + 0.5/permeability*|B|^2 as the function of every objective "
+              "with a nonzero weight (the adjoint differentiates this form, not the function), but at a random (E, B) '" +
+              names[n] + "' differs from it by " + sci(global[5*n+3]) + " (E part) and " + sci(global[5*n+4]) +
+              " (B part) relative, each must be <= 1e-12";
+    }
+  }
+  for (size_t k = 0; k < nk; ++k) {
+    const ScalarT rel = global[5*nn+2*k+1];
+    if (print) {
+      cout << "[EXPLICIT-FORMS] regularization '" << keys[k] << "': rel diff " << sci(rel) << endl;
+    }
+    if (global[5*nn+2*k] > 0.0) {
+      fail += lines[nn+k];
+    }
+    else if (!(rel <= tol)) {
+      fail += "\n  l2reg = 0.5*|" + pname + "|^2 and curlreg = 0.5*|curl(" + pname + ")|^2 (the adjoint reads the name, "
+              "not the function), but at a random " + pname + " '" + keys[k] + "' differs from it by " + sci(rel) +
+              " relative, must be <= 1e-12";
+    }
+  }
+  
+  debugger->print(1, "******** Finished PostprocessManager::checkExplicitForms");
+  
+  return fail;
+}
+
+// ========================================================================================
 // AD-free state gradient of the EM-energy objective (explicit split adjoint)
 // ========================================================================================
 
@@ -1756,6 +2058,8 @@ void PostprocessManager<Node>::addEnergyObjectiveGradState(const size_t & set, v
   bool data_avail = Kokkos::SpaceAccessibility<LA_exec, AssemblyDevice::memory_space>::accessible;
   TEUCHOS_TEST_FOR_EXCEPTION(!data_avail, std::runtime_error,
                              "Error: addEnergyObjectiveGradState requires the LA and assembly devices to share memory.");
+  TEUCHOS_TEST_FOR_EXCEPTION(!explicit_forms_checked, std::runtime_error,
+                             "Error: the explicit split objective kernels ran before checkExplicitForms.");
   
   vector_RCP grad_over = linalg->getNewOverlappedVector(set);
   grad_over->putScalar(0.0);
@@ -1767,7 +2071,8 @@ void PostprocessManager<Node>::addEnergyObjectiveGradState(const size_t & set, v
   
   for (size_t r = 0; r < objectives.size(); ++r) {
     // Regularizations are handled by addRegularizationGradParam; a zero weight carries only those
-    if (objectives[r].type == "integrated control" && objectives[r].weight != 0.0) {
+    if (objectives[r].type == "integrated control" && objectives[r].weight != 0.0 &&
+        objectives[r].explicit_part[set] == ExplicitPart::Energy) {
 
       size_t block = objectives[r].block;
       if (assembler->groups[block].size() == 0) { // no elements of this block on this rank
@@ -1842,6 +2147,8 @@ void PostprocessManager<Node>::addEnergyEndTerm(const size_t & set, vector_RCP &
   bool data_avail = Kokkos::SpaceAccessibility<LA_exec, AssemblyDevice::memory_space>::accessible;
   TEUCHOS_TEST_FOR_EXCEPTION(!data_avail, std::runtime_error,
                              "Error: addEnergyEndTerm requires the LA and assembly devices to share memory.");
+  TEUCHOS_TEST_FOR_EXCEPTION(!explicit_forms_checked, std::runtime_error,
+                             "Error: the explicit split objective kernels ran before checkExplicitForms.");
   
   auto sol_kv = sol->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
   auto u_vec = Kokkos::subview(sol_kv, Kokkos::ALL(), 0);
@@ -1849,7 +2156,9 @@ void PostprocessManager<Node>::addEnergyEndTerm(const size_t & set, vector_RCP &
   // The same objectives and integrand as addEnergyObjectiveGradState: weight*scale*int |u|^2/2
   vector<ScalarT> local(objectives.size(), 0.0), global(objectives.size(), 0.0);
   for (size_t r = 0; r < objectives.size(); ++r) {
-    if (objectives[r].type == "integrated control" && objectives[r].weight != 0.0) {
+    // An objective whose E part is not the energy keeps the rectangle rule on E
+    if (objectives[r].type == "integrated control" && objectives[r].weight != 0.0 &&
+        objectives[r].explicit_part[0] == ExplicitPart::Energy) {
 
       size_t block = objectives[r].block;
       if (assembler->groups[block].size() == 0) { // no elements of this block on this rank

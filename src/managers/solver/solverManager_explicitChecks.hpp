@@ -521,6 +521,19 @@ void SolverManager<Node>::checkExplicitAdjointTangent(MrHyDE_OptVector & gradien
   }
 }
 
+// Values in [-1, 1) from a hash of the global id, so the probes draw nothing from the random pool
+template<class V>
+void hashFill(V & v, const uint64_t salt) {
+  auto map = v->getMap();
+  auto vals = v->getLocalViewHost(Tpetra::Access::OverwriteAll);
+  for (size_t i=0; i<vals.extent(0); ++i) {
+    uint64_t h = static_cast<uint64_t>(map->getGlobalElement(i)) + salt*0x9E3779B97F4A7C15ULL;
+    h = (h ^ (h >> 30))*0xBF58476D1CE4E5B9ULL;
+    h = (h ^ (h >> 27))*0x94D049BB133111EBULL;
+    vals(i,0) = static_cast<ScalarT>((h ^ (h >> 31)) >> 11)/4503599627370496.0 - 1.0;
+  }
+}
+
 // ========================================================================================
 // Probe of 'exact B update' at its first use: the full B residual at a random (E, B) against
 // M_B C_h E, with the B mass the mass solve would use
@@ -533,17 +546,6 @@ void SolverManager<Node>::checkExplicitCurl() {
   vector_RCP E = linalg->getNewVector(0), Eo = linalg->getNewOverlappedVector(0);
   vector_RCP B = linalg->getNewVector(1), Bo = linalg->getNewOverlappedVector(1);
   vector_RCP r = linalg->getNewVector(1), ce = linalg->getNewVector(1), d = linalg->getNewVector(1);
-  // Values in [-1, 1) from a hash of the global ID, so the probe draws nothing from Tpetra's random pool
-  auto hashFill = [](vector_RCP & v, const uint64_t salt) {
-    auto map = v->getMap();
-    auto vals = v->getLocalViewHost(Tpetra::Access::OverwriteAll);
-    for (size_t i=0; i<vals.extent(0); ++i) {
-      uint64_t h = static_cast<uint64_t>(map->getGlobalElement(i)) + salt*0x9E3779B97F4A7C15ULL;
-      h = (h ^ (h >> 30))*0xBF58476D1CE4E5B9ULL;
-      h = (h ^ (h >> 27))*0x94D049BB133111EBULL;
-      vals(i,0) = static_cast<ScalarT>((h ^ (h >> 31)) >> 11)/4503599627370496.0 - 1.0;
-    }
-  };
   hashFill(E, 1);
   hashFill(B, 2);
   {
@@ -604,6 +606,76 @@ void SolverManager<Node>::checkExplicitCurl() {
     "Error: 'Solver: exact B update' needs M_B C_h E = -r_B(E, B), but at a random (E, B) |r_B + M_B C_h E| / |r_B| = " +
     val.str() + " > 1e-12: the B residual is not (dB/dt + curl E, V), or the B mass is not its consistent mass with "
     "unit 'Mass weights' (with 'sparse mass format: true', entries below 'sparse mass TOL' are dropped from it).");
+}
+
+// ========================================================================================
+// Probe of the forms the explicit adjoint differentiates, at hash-filled E, B and control
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::checkExplicitForms() {
+  const bool adjoint = explicit_cfg.adjoint;
+  const bool print = Comm->getRank() == 0 && (verbosity >= 5 || explicit_cfg.operator_check);
+  const ScalarT eps = adjoint ? explicit_cfg.eps : this->explicitSplitConstant("permittivity");
+  const bool have_over = linalg->getHaveOverlapped();
+  vector_RCP E = linalg->getNewVector(0), Eo = linalg->getNewOverlappedVector(0);
+  vector_RCP B = linalg->getNewVector(1), Bo = linalg->getNewOverlappedVector(1);
+  hashFill(E, 1);
+  hashFill(B, 2);
+  this->zeroExplicitFixedDOFs(0, E);
+  if (have_over) {
+    linalg->importVectorToOverlapped(0, Eo, E);
+    linalg->importVectorToOverlapped(1, Bo, B);
+  }
+  else {
+    Eo->assign(*E);
+    Bo->assign(*B);
+  }
+  vector_RCP d, d_over;
+  if (adjoint) {
+    d = linalg->getNewParamVector();
+    d_over = linalg->getNewOverlappedParamVector();
+    hashFill(d, 3);
+    d_over->putScalar(0.0);
+    d_over->doImport(*d, *(linalg->param_importer), Tpetra::INSERT);
+  }
+  string fail = postproc->checkExplicitForms(Eo, Bo, d_over, eps, explicit_cfg.mu, adjoint, print);
+  if (adjoint) {
+    // <-(1/eps) F^T x, d> = <x, r_E^lin(0, 0; d)>: the sweep's control blocks see all of F
+    assembler->updateStage(0, current_time, deltat);
+    vector_RCP s = linalg->getNewParamVector(), r = linalg->getNewVector(0), r0 = linalg->getNewVector(0);
+    vector_RCP zero_E = linalg->getNewOverlappedVector(0), zero_B = linalg->getNewOverlappedVector(1);
+    zero_E->putScalar(0.0);
+    zero_B->putScalar(0.0);
+    postproc->computeControlTranspose(Eo, -1.0/eps, explicit_cfg.control_block, s);
+    this->explicitLinearResidual(0, zero_E, zero_B, r, true, d_over);
+    // A term left out of src_gate stays in both, so the src_gate check of the sweep reports it
+    this->explicitLinearResidual(0, zero_E, zero_B, r0, true);
+    r->update(-1.0, *r0, 1.0);
+    Teuchos::Array<ScalarT> a(1), b(1);
+    Teuchos::Array<typename Teuchos::ScalarTraits<ScalarT>::magnitudeType> ns(1), nd(1), nx(1), nr(1);
+    s->dot(*d, a);
+    E->dot(*r, b);
+    s->norm2(ns);
+    d->norm2(nd);
+    E->norm2(nx);
+    r->norm2(nr);
+    const ScalarT rel = std::abs(a[0] - b[0])/std::max(ns[0]*nd[0] + nx[0]*nr[0], 1.0e-300);
+    std::ostringstream val;
+    val << std::scientific << std::setprecision(1) << rel;
+    if (print) {
+      cout << "[EXPLICIT-FORMS] control transpose: rel diff " << val.str() << endl;
+    }
+    if (!(rel <= 1.0e-12)) {
+      const string pname = params->discretized_param_names[0];
+      fail += "\n  'current x/y/z' = curl(" + pname + ")[x/y/z] written in 'current x/y/z' itself on every control "
+              "block, but at a random (E, " + pname + ") the control transpose and the residual differ by " + val.str() +
+              " relative, must be <= 1e-12";
+    }
+  }
+  TEUCHOS_TEST_FOR_EXCEPTION(!fail.empty(), std::runtime_error,
+    "Error: with 'fully explicit: true', a gradient or Hessian-vector product uses the adjoint of the 3D Maxwell "
+    "E/B split, which requires:" + fail);
 }
 
 // ========================================================================================

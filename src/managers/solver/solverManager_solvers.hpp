@@ -161,6 +161,10 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
     // E-only end terms of the objective: S_E = 0.5 eps int_obs |E|^2 (the EM-energy objective)
     bool end_terms = align_B && postproc->compute_objective && !postproc->is_incremental;
     ScalarT eps_end = end_terms ? this->explicitSplitConstant("permittivity") : 1.0;
+    // Before the first step, so a deck the adjoint cannot differentiate stops before its forward run
+    if (fully_explicit && (explicit_cfg.adjoint || end_terms) && !postproc->explicit_forms_checked) {
+      this->checkExplicitForms();
+    }
     if (end_terms) {
       postproc->addEnergyEndTerm(0, sol[0], 0.5*deltat*eps_end);
     }

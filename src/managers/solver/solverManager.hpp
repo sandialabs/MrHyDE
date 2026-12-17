@@ -416,6 +416,9 @@ public:
   // Once per run: |r_B(E, B) + M_B C_h E| <= 1e-12 |r_B(E, B)| at a random (E, B), or throw.
   void checkExplicitCurl();
 
+  // Once per run: PostprocessManager::checkExplicitForms and, for the adjoint, the control transpose; throws what they refuse.
+  void checkExplicitForms();
+
   /**
    * @brief x = deltat*b(stage)*P M_set^{-1} P rhs, with the mass inverse explicitMassInv[set];
    *        P zeroes the fixed (Dirichlet) DOFs.

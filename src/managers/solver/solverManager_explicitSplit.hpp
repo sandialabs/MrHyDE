@@ -289,7 +289,7 @@ void SolverManager<Node>::explicitLinearResidual(const size_t & set, vector_RCP 
 // so mu_B is not formed and the term -C^T mu_B is -dt C_h^T Bbar^n.
 // r^lin is the residual with zero control and zero source (explicitLinearResidual, which holds
 // src_gate at 0 while it evaluates the residual).
-// Requires constant eps and mu, no Neumann (ABC) condition on B, the EM-energy objective, and a deck
+// Requires constant eps and mu, no Neumann (ABC) condition on B, the EM-energy objective (checkExplicitForms), and a deck
 // that multiplies by src_gate every term independent of (E, B, p), such as sources and nonzero boundary
 // data: a term left out would stay in r^lin. The first sweep of a run checks this at every step time.
 //
@@ -310,6 +310,9 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
   // setupExplicitSplit checked the input and read eps and mu only for the analysis types adjointRequested lists
   TEUCHOS_TEST_FOR_EXCEPTION(!explicit_cfg.adjoint, std::runtime_error,
                              "Error: the explicit split adjoint ran without its setup check; add this analysis type to SolverManager::adjointRequested.");
+  if (!postproc->explicit_forms_checked) {
+    this->checkExplicitForms();
+  }
   // The forward builds M~_E on its first E solve; without it the sweep would use M_E
   TEUCHOS_TEST_FOR_EXCEPTION(averaged_loss && !averaged_loss_ready, std::runtime_error,
                              "Error: the explicit adjoint found the averaged loss on but its mass term not built.");

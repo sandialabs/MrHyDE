@@ -17,7 +17,7 @@ def sh(cmd):
 desc = ''' AD-free adjoint of the fully explicit E/B split (3D Maxwell, 9-block z-slab on
 4 ranks, HCURL control in two blocks, absorbing sigma at both ends, EM-energy objective
 plus L2 and curl regularization, 25 steps; a current pulse in the middle block, multiplied
-by src_gate). Fourteen decks:
+by src_gate). Fifteen decks:
   flag         explicit split second order: true, PEC z ends
   fwe_pec      first-order split, PEC z ends
   fwe_natural  first-order split, no Dirichlet condition
@@ -44,6 +44,8 @@ by src_gate). Fourteen decks:
   flag_curl    flag with 'exact B update: true', half step included
   fwe_pec_curlcheb
                fwe_pec_curl with the Chebyshev mass inverse at 'linear TOL: 1.0e-7'
+  fwe_pec_helper
+               fwe_pec with the EM energy as two helper functions, 'eE + eB'
 Each must pass, at round-off:
   [GRAD-CHECK] (central differences)       best rel_err <= 1e-8 (fwe_pec_noreg: 1e-11)
                                            at a step h > 0
@@ -60,7 +62,15 @@ Each must pass, at round-off:
   [EXPLICIT-CURL] printed once, C_h with 1744 entries, 436 B and 440 E DOFs, probe
   <= 1e-12; forward |dE|, |dB| and the objective check within 1e-9 of the deck without
   the flag (exact B update decks)
-Fourteen guard decks are fwe_pec with one input the explicit adjoint cannot handle; each must
+  [EXPLICIT-FORMS] one line for the objective (E part and B part energy), one per
+  regularization (none for fwe_pec_noreg) and one for the control transpose, each
+  rel diff <= 1e-12
+  every check line of fwe_pec_helper identical to fwe_pec
+Two forward runs of flag check the end terms of the second-order split: flag_fwd, and
+flag_fwd_split with the EM energy as an 'E part' and a 'B part' objective. The probe
+must find the E part of 'E part' energy and that of 'B part' zero, and the J of the two
+must agree to 1e-11 (the objective file holds 12 digits).
+Twenty guard decks are fwe_pec with one input the explicit adjoint cannot handle; each must
 exit nonzero within 300 s and print its message:
   guard_srcgate    the source not multiplied by src_gate
   guard_objective  an integrated-response objective
@@ -80,6 +90,12 @@ exit nonzero within 300 s and print its message:
   guard_curllump   'exact B update' with 'lump mass: true'
   guard_curlleap   'exact B update' with 'use leap frog: true' on B
   guard_curlmassw  'exact B update' with B mass weight 2 (the probe stops the run)
+  guard_objfunc    an objective with the E[x] term of the EM energy only
+  guard_objtime    the EM energy switched on at t = 50 fs
+  guard_objdeg     the EM energy plus a quartic term in E[x]
+  guard_regfunc    an l2reg with the x component only
+  guard_ctrlalias  the control current of eblock-0_0_5 through helper functions
+  guard_wfreq      'write frequency: 5' in Postprocess
 The objective is quadratic in the control, so the secant identity checks hessVec
 exactly; the finite-difference Hessian-vector table and the Hessian symmetry check are
 left to the longer version of this test in
@@ -106,7 +122,7 @@ def fl(s):
   except ValueError:
     return float('nan')
 
-def bar(text, grad_tol=1e-8):
+def bar(text, grad_tol=1e-8, nreg=2):
   fails, info = [], {}
   def one(tag, rx, limit):
     m = re.search(rx, text)
@@ -155,6 +171,17 @@ def bar(text, grad_tol=1e-8):
     fails.append('%d [EXPLICIT-SRC-GATE] lines, expected 1' % ngate)
   info['operator lines'] = len(op)
   info['operator worst'] = worst
+  obj = re.findall(r"\[EXPLICIT-FORMS\] objective '[^']*': E part energy, rel diff " + NUM +
+                   r"; B part energy, rel diff " + NUM, text)
+  reg = re.findall(r"\[EXPLICIT-FORMS\] regularization '[^']*': rel diff " + NUM, text)
+  ctl = re.findall(r"\[EXPLICIT-FORMS\] control transpose: rel diff " + NUM, text)
+  if (len(obj), len(reg), len(ctl), text.count('[EXPLICIT-FORMS]')) != (1, nreg, 1, 2 + nreg):
+    fails.append('[EXPLICIT-FORMS] lines: %d objective, %d regularization, %d control, %d in all; '
+                 'expected 1, %d, 1' % (len(obj), len(reg), len(ctl), text.count('[EXPLICIT-FORMS]'), nreg))
+  forms = [fl(v) for t in obj for v in t] + [fl(v) for v in reg + ctl]
+  if not all(v <= 1e-12 for v in forms):
+    fails.append('[EXPLICIT-FORMS] rel diff %s > 1e-12' % [v for v in forms if not v <= 1e-12])
+  info['forms worst'] = max(forms) if forms else float('nan')
   return fails, info
 
 DEGREES = {'fwe_pec_cheb': {'Eeqn': 1, 'Beqn': 13}, 'flag_cheb4': {'Eeqn': 4, 'Beqn': 4},
@@ -204,19 +231,34 @@ def curl_checks(name, text):
               if not abs(x - y) <= 1e-9 * abs(x)]
   return fails
 
+CHECK = re.compile(r'^\[|^ +-?[0-9]\.[0-9]+e[-+][0-9]+ +(-?[0-9]|nan)')
+SAME_AS = {'fwe_pec_helper': 'fwe_pec'}
+
+def same_checks(name, text):
+  """Every check line identical to the reference deck's."""
+  ref = [l for l in open('mrhyde_%s.log' % SAME_AS[name], errors='replace').read().splitlines() if CHECK.search(l)]
+  chk = [l for l in text.splitlines() if CHECK.search(l)]
+  if not ref or chk != ref:
+    return ['%d check lines, %d differ from %s' % (len(chk), sum(a != b for a, b in zip(chk, ref)) +
+                                                    abs(len(chk) - len(ref)), SAME_AS[name])]
+  return []
+
 GRAD_TOL = {'fwe_pec_noreg': 1e-11}
-sh('rm -f riesz.mm')
+NREG = {'fwe_pec_noreg': 0}
+sh('rm -f riesz.mm obj_flag_fwd.dat obj_flag_fwd_split.dat')
 for name in ('flag', 'fwe_pec', 'fwe_natural', 'fwe_pec_rows', 'fwe_pec_rows_wide',
              'fwe_pec_toplevel', 'fwe_pec_p', 'fwe_pec_noreg', 'fwe_pec_lumped', 'fwe_pec_cheb', 'flag_cheb4',
-             'fwe_pec_curl', 'flag_curl', 'fwe_pec_curlcheb'):
+             'fwe_pec_curl', 'flag_curl', 'fwe_pec_curlcheb', 'fwe_pec_helper'):
   log = 'mrhyde_%s.log' % name
   rc = sh('mpiexec -n 4 ../../mrhyde input_%s.yaml > %s 2>&1' % (name, log))
   text = open(log, errors='replace').read()
-  fails, info = bar(text, GRAD_TOL.get(name, 1e-8))
+  fails, info = bar(text, GRAD_TOL.get(name, 1e-8), NREG.get(name, 2))
   if name in DEGREES:
     fails += cheb_checks(name, text)
   if name in CURL_REF:
     fails += curl_checks(name, text)
+  if name in SAME_AS:
+    fails += same_checks(name, text)
   if rc != 0:
     fails.insert(0, 'exit %d' % rc)
   print('%s  %-12s %s' % ('pass' if not fails else 'FAIL', name,
@@ -234,6 +276,27 @@ ok = 0 < nctrl < ndim
 print('%s  fwe_pec_rows control rows: %d of %d' % ('pass' if ok else 'FAIL', nctrl, ndim))
 if not ok:
   status += 1
+
+FORMS = {'flag_fwd': {'EM Energy': 'energy'}, 'flag_fwd_split': {'E part': 'energy', 'B part': 'zero'}}
+J = {}
+for name in ('flag_fwd', 'flag_fwd_split'):
+  log = 'mrhyde_%s.log' % name
+  rc = sh('mpiexec -n 4 ../../mrhyde input_%s.yaml > %s 2>&1' % (name, log))
+  text = open(log, errors='replace').read()
+  parts = {m.group(1): (m.group(2), fl(m.group(3)) if m.group(3) else 0.0) for m in
+           re.finditer(r"\[EXPLICIT-FORMS\] objective '([^']*)': E part (\w+)(?:, rel diff " + NUM + r")?$", text, re.M)}
+  fails = [] if rc == 0 else ['exit %d' % rc]
+  if {k: v[0] for k, v in parts.items()} != FORMS[name] or text.count('[EXPLICIT-FORMS]') != len(FORMS[name]):
+    fails.append('[EXPLICIT-FORMS] E parts %s, expected %s' % (parts, FORMS[name]))
+  fails += ['%s rel diff %.2e > 1e-12' % (k, v[1]) for k, v in parts.items() if not v[1] <= 1e-12]
+  J[name] = fl(open('obj_%s.dat' % name).read()) if os.path.exists('obj_%s.dat' % name) else float('nan')
+  if name == 'flag_fwd_split' and not (J['flag_fwd'] != 0 and abs(J[name] - J['flag_fwd']) <= 1e-11 * abs(J['flag_fwd'])):
+    fails.append('J = %.12e, flag_fwd J = %.12e' % (J[name], J['flag_fwd']))
+  print('%s  %-14s J %.12e' % ('pass' if not fails else 'FAIL', name, J[name]))
+  for f in fails:
+    print('      ' + f)
+  if fails:
+    status += 1
 
 GUARDS = [
   ('guard_srcgate', 'with src_gate = 0 the residual of physics set Eeqn at zero state and control is not zero'),
@@ -257,6 +320,17 @@ GUARDS = [
   ('guard_curllump', "'Solver: lump mass: false' (the exact update replaces the consistent-mass solve of B)"),
   ('guard_curlleap', "the module maxwell alone in physics set Beqn, without 'use leap frog', on block eblock-0_0_0"),
   ('guard_curlmassw', "Error: 'Solver: exact B update' needs M_B C_h E = -r_B(E, B), but at a random (E, B)"),
+  ('guard_objfunc', "the EM energy 0.5*permittivity*|E|^2 + 0.5/permeability*|B|^2 as the function of every objective "
+                    "with a nonzero weight (the adjoint differentiates this form, not the function), but at a random "
+                    "(E, B) 'EM Energy' differs from it by"),
+  ('guard_objtime', "objectives that read only E[x/y/z], B[x/y/z], x, y, z and constants, but 'EM Energy' reads 't'"),
+  ('guard_objdeg', "objectives at most quadratic in E and in B with no product of E and B, but 'EM Energy' has "
+                   "degree 4 in E"),
+  ('guard_regfunc', "l2reg = 0.5*|ctrl_current|^2 and curlreg = 0.5*|curl(ctrl_current)|^2 (the adjoint reads the "
+                    "name, not the function), but at a random ctrl_current 'RegObj/l2reg' differs from it by"),
+  ('guard_ctrlalias', "'current x/y/z' = curl(ctrl_current)[x/y/z] written in 'current x/y/z' itself on every control "
+                      "block, but at a random (E, ctrl_current) the control transpose and the residual differ by"),
+  ('guard_wfreq', "the objective recorded at every time step, but in Postprocess write frequency = 5"),
 ]
 for name, msg in GUARDS:
   log = 'mrhyde_%s.log' % name
@@ -268,7 +342,7 @@ for name, msg in GUARDS:
     status += 1
 
 if its.opts.clean and not status:
-  status += its.call('rm -f mrhyde_*.log riesz.mm')
+  status += its.call('rm -f mrhyde_*.log riesz.mm obj_flag_fwd.dat obj_flag_fwd_split.dat')
 
 # ==============================================================================
 if status == 0: print('Success.')

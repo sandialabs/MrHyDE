@@ -380,6 +380,10 @@ public:
                                const int & tindex,
                                const ScalarT & deltat);
 
+  // Once per run: refuses objective and regularization functions the explicit adjoint does not differentiate
+  string checkExplicitForms(vector_RCP & E_over, vector_RCP & B_over, vector_RCP & p_over, const ScalarT & eps,
+                            const ScalarT & mu, const bool & adjoint, const bool & print);
+
   /**
    * @brief AD-free state gradient of the EM-energy 'integrated control' objectives (explicit split adjoint).
    *        grad += sum_obj weight*scale*int_{obj block} u.v over the objective's quadrature, i.e.,
@@ -796,6 +800,7 @@ public:
   vector_RCP reg_grad_over, reg_grad_owned; ///< Work vectors reused by addRegularizationGradParam.
   vector<vector<View_Sc3>> reg_elem_mats; ///< Regularization element matrices per objective and group (addRegularizationGradParam).
   bool have_reg_elem_mats = false; ///< Whether reg_elem_mats has been built.
+  bool explicit_forms_checked = false; ///< Whether checkExplicitForms has run.
   bool have_norm_weights = false; ///< Whether norm weights have been initialized.
   
   bool compute_response, write_response, compute_error, compute_subgrid_error, compute_weighted_norm; ///< Flags for various postprocessing tasks.

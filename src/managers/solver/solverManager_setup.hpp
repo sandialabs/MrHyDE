@@ -1490,15 +1490,15 @@ void SolverManager<Node>::setupExplicitSplit() {
   }
   explicit_cfg.adjoint = (solver_type == "transient" && !postproc.is_null() && this->adjointRequested());
 
-  // The second-order split adds the E-only end terms of its objective at the first and last time step
+  // The adjoint weights every time step, and the second-order split adds end terms at the first and last
   string keys;
-  if (explicit_split_second_order && !postproc.is_null()) {
+  if (!postproc.is_null()) {
     if (postproc->write_frequency != 1) { keys += " write frequency = " + std::to_string(postproc->write_frequency); }
     // compare with the defaults: PostprocessManager::setup has already added both keys to the list
     if (postproc->record_start > -DBL_MAX) { keys += string(keys.empty() ? " " : ", ") + "record start time is set"; }
     if (postproc->record_stop < DBL_MAX) { keys += string(keys.empty() ? " " : ", ") + "record stop time is set"; }
   }
-  if (!keys.empty() && !explicit_cfg.adjoint && Comm->getRank() == 0) {
+  if (!keys.empty() && explicit_split_second_order && !explicit_cfg.adjoint && Comm->getRank() == 0) {
     cout << "MrHyDE WARNING: explicit split second order assumes the objective is recorded at every time step, "
          << "but in Postprocess" << keys << ". The objective then mixes the recorded steps with end terms at the "
          << "first and last time step, and the explicit split adjoint gradient will not match it." << endl;
@@ -1585,7 +1585,7 @@ void SolverManager<Node>::setupExplicitSplit() {
     }
 
     if (!keys.empty()) {
-      fail += "\n  the objective recorded at every time step with 'explicit split second order', but in Postprocess" + keys;
+      fail += "\n  the objective recorded at every time step, but in Postprocess" + keys;
     }
 
     // The sweep differentiates the EM energy of 'integrated control' objectives and the l2reg and curlreg terms
