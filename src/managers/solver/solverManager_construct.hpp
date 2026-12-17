@@ -66,13 +66,6 @@ Comm(Comm_), settings(settings_), mesh(mesh_), disc(disc_), physics(physics_), a
   
   maxTimeStepCuts = settings->sublist("Solver").get<int>("maximum time step cuts",5);
 
-  // Revolve checkpointing for the transient adjoint.  Selected by
-  //   Analysis: forward state recovery type: checkpointing
-  // with the storage budget given by "number of checkpoints".
-  use_checkpointing = (settings->sublist("Analysis").get<string>("forward state recovery type","file")
-                       == "checkpointing");
-  num_checkpoints = settings->sublist("Analysis").get<int>("number of checkpoints",10);
-  num_forward_solves = 0;
   amplification_factor = settings->sublist("Solver").get<double>("explicit amplification factor",10.0);
   
   use_param_mass = settings->sublist("Solver").get<bool>("use parameter mass",false);
@@ -96,6 +89,9 @@ Comm(Comm_), settings(settings_), mesh(mesh_), disc(disc_), physics(physics_), a
   
   // Explicit integration mode - may disable some features
   fully_explicit = settings->sublist("Solver").get<bool>("fully explicit",false);
+  this->parseTrajectoryCheckpointing();
+  use_checkpointing = ckpt_enabled && fully_explicit;
+  num_checkpoints = static_cast<int>(ckpt_settings.num_checkpoints);
   // Second-order E/B split (set 0 = {E}, set 1 = {B}, both FWE): the E set gets the source at
   // t_n + dt/2 (FWE-midpoint) and the averaged loss, unless the deck sets them itself
   explicit_split_second_order = settings->sublist("Solver").get<bool>("explicit split second order",false);

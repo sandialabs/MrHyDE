@@ -38,6 +38,8 @@ ANONYMOUS:
         RefMaxwell Settings:
           xml param file: ../xml/refmaxwell_emin.xml
           'filter SM': true
+    Trajectory checkpointing:
+      report: true
   Analysis:
     forward state recovery type: checkpointing
     number of checkpoints: 3

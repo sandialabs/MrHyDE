@@ -1492,8 +1492,6 @@ Analysis ->
  save sensor data = 0   [default]
  sensor prefix = sensor   [default]
  additive normal noise standard dev = 0   [default]
- forward state recovery type = file   [default]
- number of checkpoints = 10   [default]
  ROL2 -> 
   General -> 
    Do magnitude check = 0   [default]

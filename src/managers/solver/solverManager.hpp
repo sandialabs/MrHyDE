@@ -19,6 +19,8 @@
 #include "postprocessManager.hpp"
 #include "solutionStorage.hpp"
 #include "revolve.hpp"
+#include "trajectoryStore.hpp"
+#include "scopeGuards.hpp"
 #include "linearAlgebraInterface.hpp"
 #include "block_prec/CrsFilter.hpp"
 #include "param_riesz/ParamRieszConfig.hpp"
@@ -317,22 +319,6 @@ public:
   /** @brief Executes adjoint solve for gradient computation */
   void adjointModel(MrHyDE_OptVector & gradient);
 
-  /**
-   * @brief Transient adjoint using Revolve (Algorithm 799) checkpointing.
-   *
-   * Same gradient as adjointModel, but stores num_checkpoints states instead of
-   * the whole trajectory and recomputes the rest, so the result is exact rather
-   * than approximate.  Costs num_steps + minExtraForwardSteps forward solves.
-   *
-   * With incremental = true it is the second-order adjoint of a Hessian-vector
-   * product instead: the recomputed states are the tangent states w (zero initial
-   * state, control set to the direction v by incrementalForwardModel, src_gate held
-   * at 0 by the caller), and
-   * the reverse sweep adds into the Hessian-vector product.  The caller holds
-   * postproc->is_incremental_adjoint.
-   */
-  void checkpointedAdjointModel(MrHyDE_OptVector & gradient, const bool & incremental = false);
-  
   /** @brief Tangent sweep for hessVec (c_y w = -c_u v) */
   void incrementalForwardModel(MrHyDE_OptVector & v);
   
@@ -369,6 +355,24 @@ public:
                       vector<vector_RCP> & sol,
                       vector<vector_RCP> & sol_prev,
                       const int & stepProg);
+
+  // Reads 'Solver: Trajectory checkpointing' (or the older Analysis keys) without inserting defaults
+  void parseTrajectoryCheckpointing();
+
+  // Rejects unsupported configurations and creates the trajectory stores
+  void setupTrajectoryCheckpointing();
+
+  // The state or tangent store when that kind is checkpointed, else null
+  Teuchos::RCP<TrajectoryStore<Node> > checkpointedTrajectory(const bool tangent);
+
+  // Steps transientSolver's forward loop takes from start_time to end_time
+  int countTimeSteps(const ScalarT & start_time, const ScalarT & end_time);
+
+  // Recomputes forward states of the given kind inside a reverse sweep
+  TrajectoryStepper<vector<vector_RCP> > recomputeStepper(const bool tangent);
+
+  // One recomputed forward step: u holds the state [set] of step j-1 (time t_prev) on entry, of step j on exit.
+  void recomputeStep(vector<vector_RCP> & u, const int j, const ScalarT t_prev, const ScalarT dt);
 
   /** @brief Nonlinear solve for a specific stage */
   int nonlinearSolver(const size_t & set, const size_t & stage,
@@ -613,6 +617,13 @@ public:
   bool use_meas_as_dbcs;         // Use measurements as Dirichlet conditions
   bool compute_fwd_sens;         // Whether forward sensitivities are computed
 
+  bool ckpt_enabled = false;     // 'Solver: Trajectory checkpointing' with a type other than none
+  TrajectorySettings ckpt_settings;
+  bool ckpt_gradient = false;    // checkpoint the state trajectory u
+  bool ckpt_hessian = false;     // checkpoint the tangent trajectory du of the exact hessVec
+  Teuchos::RCP<TrajectoryStore<Node> > state_store, tangent_store;
+  vector<vector<vector_RCP> > recompute_history;   // step history for takeForwardStep during a recompute
+
   bool use_checkpointing;        // Use Revolve checkpointing for the transient adjoint
   bool explicit_gate_checked = false; // explicitSplitAdjoint has checked, at every step, that src_gate = 0 leaves no constant residual
   bool explicit_curl_checked = false; // checkExplicitCurl has run
@@ -635,6 +646,14 @@ public:
     const ScalarT current_time_, deltat_;
     const int time_index_, time_step_, dynamic_index_, averaged_loss_set_;
   };
+  // forward sweep state while recomputed steps run, set by the stepper's begin and cleared by its end
+  std::unique_ptr<SweepScope> recompute_scope;
+  // src_gate off while tangent states are recomputed
+  std::unique_ptr<ScalarParamGuard<Teuchos::RCP<ParameterManager<Node> > > > recompute_gate;
+  // trk_gate at the value the tangent forward ran with while tangent states are recomputed
+  std::unique_ptr<ScalarParamGuard<Teuchos::RCP<ParameterManager<Node> > > > recompute_trk_gate;
+  // trk_gate as the last tangent forward sweep ran (empty without a trk_gate parameter)
+  vector<ScalarT> tangent_trk_gate;
 
   vector<bool> scalarDirichletData;   // True if scalar Dirichlet values exist
   vector<bool> staticDirichletData;   // True if static Dirichlet data provided

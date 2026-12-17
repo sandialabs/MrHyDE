@@ -252,34 +252,7 @@ void SolverManager<Node>::completeSetup() {
     share_auxiliary_data(linalg->context_BndryL2);
   }
   
-  // Under checkpointing the adjoint drivers recompute the states and record() stores none, so refuse
-  // whatever reads stored states. Deck data only: every rank throws or none does.
-  if (use_checkpointing && !postproc.is_null() && this->adjointRequested()) {
-    const Teuchos::ParameterList & apl = settings->sublist("Analysis");
-    const string atype = apl.get<string>("analysis type");
-    auto flag = [](const Teuchos::ParameterList & pl, const string & key) {
-      return pl.isType<bool>(key) && pl.get<bool>(key);
-    };
-    string fail;
-    if (solver_type == "steady-state") {
-      fail += "\n  'Solver: solver: steady-state': the steady-state adjoint and Hessian read the stored states";
-    }
-    if ((atype == "ROL" || atype == "ROL2") && apl.isSublist(atype) && apl.sublist(atype).isSublist("General") &&
-        flag(apl.sublist(atype).sublist("General"), "Generate data")) {
-      fail += "\n  'Analysis: " + atype + ": General: Generate data' copies the stored forward states";
-    }
-    if ((atype == "UQ" || atype == "DCI") && apl.isSublist("UQ") && flag(apl.sublist("UQ"), "write solutions to text file")) {
-      fail += "\n  'Analysis: UQ: write solutions to text file' writes the stored forward states";
-    }
-    if (atype == "ROLStoch") {
-      fail += "\n  'Analysis: analysis type: ROLStoch' caches the stored forward states of every sample";
-    }
-    TEUCHOS_TEST_FOR_EXCEPTION(!fail.empty(), std::runtime_error,
-      "Error: 'Analysis: forward state recovery type: checkpointing' stores no forward states, "
-      "but these settings read them:" + fail);
-    postproc->soln_checkpointed = true;
-    postproc->incr_soln_checkpointed = true;
-  }
+  this->setupTrajectoryCheckpointing();
 
   debugger->print("**** Finished SolverManager::completeSetup()");
   
@@ -1616,6 +1589,9 @@ void SolverManager<Node>::setupExplicitSplit() {
       }
       if (num_checkpoints < 1) {
         fail += "\n  'Analysis: number of checkpoints' >= 1";
+      }
+      if (ckpt_settings.type != CheckpointType::Revolve || ckpt_settings.num_checkpoints < 1 || !ckpt_gradient || !ckpt_hessian) {
+        fail += "\n  'type: revolve' with an integer 'number of checkpoints' and 'apply to: both' under checkpointing";
       }
     }
 

@@ -21,8 +21,8 @@ namespace MrHyDE {
     BoolFlagGuard & operator=(const BoolFlagGuard &) = delete;
   };
 
-  // RAII: set a scalar param to 0 on entry and restore the value it had on exit (including throw),
-  // so a guard opened while the param is already 0 leaves it at 0. quiet: no "Updated Params" lines.
+  // RAII: set a scalar param to 0 (or to value) on entry and restore the value it had on exit (including throw),
+  // so a guard without value opened while the param is already 0 leaves it at 0. quiet: no "Updated Params" lines.
   // With dynamic scalar params, getParam and setParam act on the slice of the current time index
   // only; a guard held while the time index moves restores its saved value into the later slice.
   // setParam changes paramvals only. sacadoizeParams copies them into the device views of every time
@@ -34,10 +34,11 @@ namespace MrHyDE {
     string name_;
     bool print_;
     vector<ScalarT> saved_;
-    ScalarParamGuard(ParamsPtr & p, const string & name, const bool & quiet = false)
+    ScalarParamGuard(ParamsPtr & p, const string & name, const bool & quiet = false,
+                     const vector<ScalarT> & value = vector<ScalarT>())
       : params_(p), name_(name), print_(!quiet), saved_(p->getParam(name)) {
       vector<ScalarT> off(saved_.size(), 0.0);
-      params_->setParam(off, name_, print_);
+      params_->setParam(value.empty() ? off : value, name_, print_);
       params_->sacadoizeParams(false);
       params_->updateDynamicParams(params_->dynamic_timeindex);
     }

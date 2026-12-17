@@ -9,7 +9,9 @@ from mrhyde_test_support import *
 # Parsing input
 
 desc = ''' LQ Hessian-vector checks for a small transient Maxwell E-B control
-case using the exact HessVec path. Asserts on [HV-*] and Hessian symmetry. '''
+case using the exact HessVec path. Asserts on [HV-*] and Hessian symmetry. A copy
+with a y source gated by trk_gate must print the same check lines stored and with
+both kinds checkpointed. '''
 
 its = mrhyde_test_support(desc)
 
@@ -106,8 +108,49 @@ nogate_checks = [
 ]
 status += check_predicates('mrhyde_nogate.log', nogate_checks, verbose=True)
 
+# Same deck with a y source gated by trk_gate, which the tangent forward keeps on. With direct solves the
+# checkpointed run must print the stored run's check lines, which needs trk_gate on in recomputed tangent steps.
+def _with_edits(text, edits):
+  for old, new in edits:
+    if text.count(old) != 1:
+      raise RuntimeError('input.yaml: expected one %r' % old)
+    text = text.replace(old, new)
+  return text
+
+def _check_rows(text):
+  return [l for l in text.splitlines() if re.search(r'^\[|^ +-?[0-9]\.[0-9]+e[-+][0-9]+ +(-?[0-9]|nan)', l)]
+
+with open('input.yaml') as f:
+  base = f.read()
+src_x = "      current x: 'src_gate*(gt*exp(-2*timebub*(t<toff))*(z<zmax)*(z>zmin))'\n"
+trk = [("    src_gate:\n", "    trk_gate:\n      type: scalar\n      value: 1.0\n      usage: inactive\n    src_gate:\n"),
+       (src_x + "      current y: '0'\n",
+        src_x + "      current y: 'trk_gate*(gt*exp(-2*timebub*(t<toff))*(z<zmax)*(z>zmin))'\n"),
+       ("    use direct solver: false\n", "    use direct solver: true\n")]
+ckpt = [("  Solver:\n", "  Solver:\n    Trajectory checkpointing:\n      type: revolve\n"
+                        "      number of checkpoints: 1\n      apply to: both\n")]
+trk_status = 0
+for name, edits in (('trk_stored', trk), ('trk_ckpt', trk + ckpt)):
+  with open('input_%s.yaml' % name, 'w') as f:
+    f.write(_with_edits(base, edits))
+  trk_status += its.call('mpiexec -n 3 ../../mrhyde input_%s.yaml >& mrhyde_%s.log' % (name, name))
+with open('mrhyde_trk_stored.log') as f:
+  trk_rows = _check_rows(f.read())
+trk_checks = [
+  ('stored run prints the check lines',
+   lambda text: (len(trk_rows) > 10, '%d lines' % len(trk_rows))),
+  ('checkpointed run prints the same check lines',
+   lambda text: (_check_rows(text) == trk_rows,
+                 '%d of %d equal' % (sum(a == b for a, b in zip(_check_rows(text), trk_rows)), len(trk_rows)))),
+]
+trk_status += check_predicates('mrhyde_trk_ckpt.log', trk_checks, verbose=True)
+if not trk_status:
+  os.remove('input_trk_stored.yaml')
+  os.remove('input_trk_ckpt.yaml')
+status += trk_status
+
 if its.opts.clean and not status:
-  status += its.call('rm -f mrhyde.log mrhyde_nogate.log')
+  status += its.call('rm -f mrhyde.log mrhyde_nogate.log mrhyde_trk_stored.log mrhyde_trk_ckpt.log')
 
 # ==============================================================================
 if status == 0: print('Success.')

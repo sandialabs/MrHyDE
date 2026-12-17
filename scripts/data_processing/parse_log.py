@@ -24,6 +24,17 @@ SOLVE_ITERS = re.compile(r"Number of Iterations = (\d+) [<=>]+ (\d+)")
 FLOAT = r"[-+]?\d\.\d+e[-+]\d+"
 TR_KEYS = ("iter", "value", "gnorm", "snorm", "delta", "nfval", "ngrad", "tr_flag", "iterCG", "flagCG")
 TR_ROW = re.compile(r"^\s*(\d+)" + (r"\s+(%s)" % FLOAT) * 4 + r"\s+(\d+)" * 5 + r"\s*$")
+TRAJ_SUMMARY = re.compile(r"\*\*\*\* Trajectory checkpointing: kind (\w+), steps (\d+), checkpoints (\d+), "
+                          r"re-solves (\d+), predicted (\d+), stored states (\d+)"
+                          r"(?:, mode ([\w-]+), disk slots (\d+), disk writes (\d+), disk reads (\d+))?")
+TRAJ_KEYS = ("kind", "steps", "checkpoints", "resolves", "predicted", "stored",
+             "mode", "disk_slots", "disk_writes", "disk_reads")
+TRAJ_CHOICE = re.compile(r"\*\*\*\* Trajectory checkpointing choice: ([\w-]+), steps (\d+), checkpoints (\d+), "
+                         r"disk slots (\d+), predicted re-solves (\d+), .* MB \((.*)\); kind (\w+), "
+                         r"state bytes (\d+) ?(owned|overlapped)?(?: \((\d+) overlapped\))?.*?, "
+                         r"all ranks (\d+) owned and (\d+) overlapped, RAM headroom (-?\d+) bytes, budget bound by (.+)$")
+TRAJ_CHOICE_KEYS = ("mode", "steps", "checkpoints", "disk_slots", "predicted", "reason", "kind",
+                    "state_bytes", "storage", "overlapped_bytes", "owned_total", "overlapped_total", "headroom", "bound")
 ROL_ROW = re.compile(r"^\s*(\d+)\s+(%s)\s+(%s)" % (FLOAT, FLOAT))
 STEP_RTOL = 1.0e-6   # ROL prints seven significant digits
 # "[InnerKrylov] forward sweep 1, solve 17: outer 2 | B 2 solves, 19.50 its/solve, max 20 | ..."
@@ -194,6 +205,43 @@ def trust_region_rows(lines):
             g = m.groups()
             rows.append(dict(zip(TR_KEYS, [int(g[0])] + [float(v) for v in g[1:5]] + [int(v) for v in g[5:]])))
     return rows
+
+
+def _typed(values, text_keys, keys):
+    return dict((k, v if (v is None or k in text_keys) else int(v)) for k, v in zip(keys, values))
+
+
+def trajectory_summaries(lines):
+    """One dict per checkpointed reverse sweep ('report: true'), keyed by TRAJ_KEYS."""
+    out = []
+    for line in lines:
+        m = TRAJ_SUMMARY.search(line)
+        if m:
+            out.append(_typed(m.groups(), ("kind", "mode"), TRAJ_KEYS))
+    return out
+
+
+def trajectory_choices(lines):
+    """One dict per checkpointed forward sweep ('report: true'), keyed by TRAJ_CHOICE_KEYS."""
+    out = []
+    for line in lines:
+        m = TRAJ_CHOICE.search(line.rstrip())
+        if m:
+            out.append(_typed(m.groups(), ("mode", "reason", "kind", "storage", "bound"), TRAJ_CHOICE_KEYS))
+    return out
+
+
+def trajectory_sweeps(lines):
+    """(choice, summary) per reverse sweep; the choice is the last one of the same kind before it, or None."""
+    last, out = {}, []
+    for line in lines:
+        choice = trajectory_choices([line])
+        if choice:
+            last[choice[0]["kind"]] = choice[0]
+        summary = trajectory_summaries([line])
+        if summary:
+            out.append((last.get(summary[0]["kind"]), summary[0]))
+    return out
 
 
 def rol_rows(lines):

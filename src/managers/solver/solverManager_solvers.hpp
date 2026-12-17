@@ -141,6 +141,10 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
     bool align_B = fully_explicit && explicit_split_second_order;
     vector<vector_RCP> sol_out = sol;
     this->setForwardStartState(sol);
+    Teuchos::RCP<TrajectoryStore<Node> > trajectory = this->checkpointedTrajectory(postproc->is_incremental);
+    if (!trajectory.is_null()) {
+      trajectory->begin(this->countTimeSteps(current_time, end_time), sol);
+    }
     if (align_B) { // initial[1] still holds B(0), with its Dirichlet values
       sol_out[1] = linalg->getNewOverlappedVector(1);
       sol_out[1]->assign(*(initial[1]));
@@ -157,6 +161,9 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
     }
     
     postproc->record(sol,current_time,0,deltat,sol_out);
+    if (!trajectory.is_null()) {
+      trajectory->record(0, sol, current_time, deltat);
+    }
 
     // E-only end terms of the objective: S_E = 0.5 eps int_obs |E|^2 (the EM-energy objective)
     bool end_terms = align_B && postproc->compute_objective && !postproc->is_incremental;
@@ -212,11 +219,16 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
         else {
           postproc->record(sol,current_time,stepProg,deltat,sol_out);
         }
+        if (!trajectory.is_null()) {
+          trajectory->record(stepProg, sol, current_time, deltat);
+        }
         
       }
       else { // something went wrong, cut time step and try again
         TEUCHOS_TEST_FOR_EXCEPTION(align_B, std::runtime_error,
                                    "Error: explicit split second order requires a fixed time step (no time step cuts).");
+        TEUCHOS_TEST_FOR_EXCEPTION(!trajectory.is_null(), std::runtime_error,
+                                   "Error: checkpointed adjoints require a fixed time step (no time step cuts).");
         deltat *= 0.5;
         numCuts += 1;
         for (size_t set=0; set<sol.size(); ++set) {
@@ -286,7 +298,16 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
     // TODO will this be affected by having physics sets with different timesteppers?
     int store_index = 0;
     auto & soln_source = postproc->is_incremental_adjoint ? postproc->incr_soln : postproc->soln;
-    size_t numFwdSteps = soln_source[set]->getTotalTimes(store_index)-1;
+    Teuchos::RCP<TrajectoryStore<Node> > trajectory = this->checkpointedTrajectory(postproc->is_incremental_adjoint);
+    TrajectoryStepper<vector<vector_RCP> > stepper;
+    size_t numFwdSteps = 0;
+    if (trajectory.is_null()) {
+      numFwdSteps = soln_source[set]->getTotalTimes(store_index)-1;
+    }
+    else {
+      numFwdSteps = trajectory->numRecordedSteps();
+      stepper = this->recomputeStepper(postproc->is_incremental_adjoint);
+    }
 
     for (size_t timeiter = 0; timeiter<numFwdSteps; timeiter++) {
       size_t cindex = numFwdSteps-timeiter;
@@ -302,22 +323,30 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
       // TMW: this is specific to implicit Euler
       // Needs to be generalized
       // Also, need to implement checkpoint/recovery
-      bool fndu = soln_source[set]->extract(sol[set], cindex);
-      if (!fndu) {
-        TEUCHOS_TEST_FOR_EXCEPTION(true,std::runtime_error,"Error: MrHyDE was not able to find forward solution");
+      ScalarT t_prev = 0.0;
+      if (trajectory.is_null()) {
+        bool fndu = soln_source[set]->extract(sol[set], cindex);
+        if (!fndu) {
+          TEUCHOS_TEST_FOR_EXCEPTION(true,std::runtime_error,"Error: MrHyDE was not able to find forward solution");
+        }
+        bool fndup = soln_source[set]->extract(sol_prev[set], cindex-1);
+        if (!fndup) {
+          TEUCHOS_TEST_FOR_EXCEPTION(true,std::runtime_error,"Error: MrHyDE was not able to find previous forward solution");
+        }
+        t_prev = soln_source[set]->getSpecificTime(store_index, cindex-1);
       }
-      bool fndup = soln_source[set]->extract(sol_prev[set], cindex-1);
-      if (!fndup) {
-        TEUCHOS_TEST_FOR_EXCEPTION(true,std::runtime_error,"Error: MrHyDE was not able to find previous forward solution");
+      else {
+        vector<vector_RCP> u_k, u_km1;
+        trajectory->fetch(static_cast<int>(cindex), stepper, u_k, u_km1, t_prev);
+        sol[set] = u_k[set];
+        sol_prev[set] = u_km1[set];
       }
       //params->updateDynamicParams(cindex-1);
       params->updateDynamicParams(cindex-1);
       //assembler->performGather(set,u_prev[set],0,0);
       //assembler->resetPrevSoln(set);
 
-      int stime_index = cindex-1;
-
-      current_time = soln_source[set]->getSpecificTime(store_index, stime_index);
+      current_time = t_prev;
       postproc->setTimeIndex(cindex);
       assembler->updateStage(stage, current_time, deltat);
       
@@ -337,6 +366,13 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
       
       is_final_time = false;
       
+    }
+    if (!trajectory.is_null() && numFwdSteps > 0 && Comm->getRank() == 0 && ckpt_settings.report) {
+      size_t stored_states = 0;
+      for (const auto & times : soln_source[set]->extractAllTimes()) {
+        stored_states += times.size();
+      }
+      cout << trajectory->summary(stored_states) << endl;
     }
     
   }

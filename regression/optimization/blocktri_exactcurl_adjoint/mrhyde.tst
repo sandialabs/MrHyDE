@@ -4,7 +4,7 @@ import os, re, sys, random
 sys.path.append("../../scripts")
 sys.path.append("../../../scripts/data_processing")
 from mrhyde_test_support import *
-from parse_log import Results, inner_krylov_history, rol_rows, timer_calls, trust_region_rows
+from parse_log import Results, inner_krylov_history, rol_rows, timer_calls, trajectory_summaries, trust_region_rows
 
 its = mrhyde_test_support(''' Exact-curl block-triangular state solves, upper triangle and
 'triangle: full' block LU, must give the direct solver's gradient and trust-region step; adjoint
@@ -63,12 +63,12 @@ for name, label in [('exactcurl', 'exact-curl'), ('lu', 'block LU'), ('ckpt', 'c
 
 # Inner solves are CG and the Riesz map is factored, so ICGS calls = outer solves + outer iterations.
 for name in ('ckpt', 'ckpt_exactcurl'):
-  used = re.findall(r'forward solves used\s*:\s*(\d+)\s*\(predicted (\d+)\)', logs[name])
-  stored = re.findall(r'states in full storage\s*:\s*(\d+)', logs[name])
-  second = logs[name].count('Checkpointed second-order adjoint complete')
-  res.add(second > 0 and len(used) > second and all(a == b for a, b in used) and all(s == '0' for s in stored),
+  sweeps = trajectory_summaries(lines[name])
+  state = sum(1 for s in sweeps if s['kind'] == 'state')
+  tangent = sum(1 for s in sweeps if s['kind'] == 'tangent')
+  res.add(state > 0 and tangent > 0 and all(s['resolves'] == s['predicted'] and s['stored'] == 0 for s in sweeps),
           '%s gradient and Hessian sweeps recompute from checkpoints' % name,
-          '%d sweeps, %d second-order' % (len(used), second))
+          '%d sweeps, %d second-order' % (len(sweeps), tangent))
 ortho = timer_calls(lines['lu'], 'Belos: ICGS[2]: Orthogonalization')
 solves = timer_calls(lines['lu'], 'MrHyDE::LinearAlgebraInterface::linearSolver*()')
 if not ortho or not solves:

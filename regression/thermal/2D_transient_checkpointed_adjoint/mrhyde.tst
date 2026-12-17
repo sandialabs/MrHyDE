@@ -7,6 +7,8 @@ import string
 import shutil
 sys.path.append("../../scripts")
 from mrhyde_test_support import *
+sys.path.append("../../../scripts/data_processing")
+from parse_log import trajectory_summaries
 
 # ==============================================================================
 # Parsing input
@@ -80,25 +82,14 @@ for budget in budgets:
               % (budget, i, error/scale))
         status += 1
 
-  # The schedule should cost exactly num_steps + p(num_steps, budget) forward
-  # solves, and should not leave the trajectory in full storage.
-  solves = None
-  stored = None
-  for line in open('ckpt%d.log' % budget):
-    if 'forward solves used' in line:
-      solves = int(line.split(':')[1].split()[0])
-    if 'states in full storage' in line:
-      stored = int(line.split(':')[1].split()[0])
-
-  expected = num_steps + min_extra_forward_steps(num_steps, budget)
-  if solves != expected:
-    print('  Failure: %d checkpoints cost %s solves, expected %d.'
-          % (budget, solves, expected))
-    status += 1
-
-  if stored != 0:
-    print('  Failure: %d checkpoints left %s states in full storage, expected 0.'
-          % (budget, stored))
+  # The forward sweep is the schedule's first sweep, so the reverse sweep re-solves
+  # p(num_steps, budget) - (num_steps - 1) steps and keeps nothing in full storage.
+  sweeps = trajectory_summaries(open('ckpt%d.log' % budget).read().splitlines())
+  expected = min_extra_forward_steps(num_steps, budget) - (num_steps - 1)
+  got = [(s['kind'], s['steps'], s['resolves'], s['predicted'], s['stored']) for s in sweeps]
+  if got != [('state', num_steps, expected, expected, 0)]:
+    print('  Failure: %d checkpoints: sweeps %s, expected one state sweep of %d steps, %d re-solves, none stored.'
+          % (budget, got, num_steps, expected))
     status += 1
 
 # ------------------------------
