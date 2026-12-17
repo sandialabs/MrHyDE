@@ -1,8 +1,5 @@
-# Unit tests for the Revolve checkpointing schedule (Griewank & Walther,
-# "Algorithm 799: Revolve", ACM TOMS 26(1), 2000).
-#
-# revolve.hpp has no Trilinos, Kokkos or MPI dependencies, so this test
-# deliberately links nothing and builds in a second.
+# Unit tests for trajectory checkpointing: the Revolve and two-level schedules, the trajectory file, the chooser
+# and the memory query. Only the memory tests need MPI; none links Trilinos.
 
 INCLUDE_DIRECTORIES ( ./
   ../../src/tools
@@ -18,3 +15,65 @@ SET_TARGET_PROPERTIES(revolve PROPERTIES
   CXX_STANDARD_REQUIRED ON)
 
 ADD_TEST(NAME checkpointing_revolve COMMAND revolve)
+
+ADD_EXECUTABLE(trajectory
+trajectory.cpp)
+
+SET_TARGET_PROPERTIES(trajectory PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON)
+
+ADD_TEST(NAME checkpointing_trajectory COMMAND trajectory)
+
+ADD_EXECUTABLE(two_level
+two_level.cpp)
+
+SET_TARGET_PROPERTIES(two_level PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON)
+
+ADD_TEST(NAME checkpointing_two_level COMMAND two_level)
+
+ADD_EXECUTABLE(trajectory_file
+trajectory_file.cpp)
+
+SET_TARGET_PROPERTIES(trajectory_file PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON)
+
+ADD_TEST(NAME checkpointing_trajectory_file COMMAND trajectory_file ${CMAKE_CURRENT_BINARY_DIR})
+
+ADD_EXECUTABLE(chooser
+chooser.cpp)
+
+SET_TARGET_PROPERTIES(chooser PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON)
+
+ADD_TEST(NAME checkpointing_chooser COMMAND chooser)
+
+# memoryInfo.hpp includes mpi.h, which the Trilinos compiler set at the top level provides
+ADD_EXECUTABLE(memory_parse
+memory_parse.cpp)
+
+SET_TARGET_PROPERTIES(memory_parse PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON)
+
+ADD_TEST(NAME checkpointing_memory_parse COMMAND memory_parse ${CMAKE_CURRENT_BINARY_DIR}/memory_parse_root)
+
+ADD_EXECUTABLE(memory_info
+memory_info.cpp)
+
+SET_TARGET_PROPERTIES(memory_info PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON)
+
+# the test expects every rank on one node
+IF (Trilinos_MPI_EXEC)
+  SET(CHECKPOINTING_MPIEXEC ${Trilinos_MPI_EXEC})
+ELSE()
+  FIND_PROGRAM(CHECKPOINTING_MPIEXEC NAMES mpiexec mpirun)
+ENDIF()
+ADD_TEST(NAME checkpointing_memory_info_np1 COMMAND ${CHECKPOINTING_MPIEXEC} -n 1 $<TARGET_FILE:memory_info>)
+ADD_TEST(NAME checkpointing_memory_info_np2 COMMAND ${CHECKPOINTING_MPIEXEC} -n 2 $<TARGET_FILE:memory_info>)
