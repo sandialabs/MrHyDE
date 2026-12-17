@@ -23,6 +23,12 @@ void SolverManager<Node>::forwardModel(ScalarT & objective) {
   params->sacadoizeParams(false);
   postproc->resetObjectives();
   postproc->resetSolutions();
+  forward_trajectory_released = false;
+  // Each hessVec records its tangent before reading it, so a new state sweep releases the last one.
+  Teuchos::RCP<TrajectoryStore<Node> > tangent = this->checkpointedTrajectory(true);
+  if (!tangent.is_null()) {
+    tangent->release();
+  }
   linalg->startSweep(is_adjoint);
   
   for (size_t set=0; set<setnames.size(); ++set) {
@@ -166,6 +172,7 @@ void SolverManager<Node>::incrementalForwardModel(MrHyDE_OptVector & v) {
   BoolFlagGuard incr_guard(postproc->is_incremental);
   // A tangent step recomputed from a checkpoint must run with the trk_gate value this sweep runs with.
   tangent_trk_gate = params->getParam("trk_gate");
+  this->releaseIdleForwardTrajectory();
 
   // store() appends; reset so a second hessVec does not grow the timeline.
   for (size_t set=0; set<postproc->incr_soln.size(); ++set) {

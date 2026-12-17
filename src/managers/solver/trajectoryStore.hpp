@@ -50,14 +50,16 @@ namespace MrHyDE {
     typedef Teuchos::RCP<LA_MultiVector> vector_RCP;
     // one vector per physics set, stepped together
     typedef std::vector<vector_RCP> State;
+    typedef std::vector<State> SlotPool;
 
     TrajectoryStore(const string & kind, const bool checkpointed, const TrajectorySettings & settings,
                     const Teuchos::RCP<MpiComm> & comm, const std::vector<Teuchos::RCP<const LA_Map> > & owned_maps,
                     const std::vector<Teuchos::RCP<const LA_Map> > & overlapped_maps,
-                    const std::vector<Teuchos::RCP<LA_Import> > & importers, const bool owned_allowed)
+                    const std::vector<Teuchos::RCP<LA_Import> > & importers, const bool owned_allowed,
+                    const Teuchos::RCP<SlotPool> & pool)
       : kind_(kind), checkpointed_(checkpointed), settings_(settings), comm_(comm),
         owned_maps_(owned_maps), overlapped_maps_(overlapped_maps), importers_(importers),
-        owned_allowed_(owned_allowed) {
+        owned_allowed_(owned_allowed), pool_(pool) {
       const size_t num_sets = owned_maps_.size();
       distinct_maps_.assign(num_sets, false);
       owned_rows_.resize(num_sets);
@@ -96,7 +98,23 @@ namespace MrHyDE {
       }
 
       const bool owned = distinct && owned_allowed_ && this->ownedImportIsExact(u0);
-      const std::uint64_t held = this->heldBytes();
+      std::uint64_t held = this->heldBytes();
+      if (!pool_.is_null()) {
+        // Idle slots this sweep cannot take are freed, as a release without the pool frees them; with owned slots it
+        // takes overlapped ones only for the two work vectors of a new trajectory.
+        const std::vector<Teuchos::RCP<const LA_Map> > & slot_maps = owned ? owned_maps_ : overlapped_maps_;
+        int work = (owned && (traj_.is_null() || !owned_)) ? 2 : 0;
+        SlotPool kept;
+        for (const State & u : *pool_) {
+          const bool slot = this->onMaps(u, slot_maps);
+          if (slot || (work > 0 && this->onMaps(u, overlapped_maps_))) {
+            work -= slot ? 0 : 1;
+            held += bytesOf(u);
+            kept.push_back(u);
+          }
+        }
+        pool_->swap(kept);
+      }
       const std::uint64_t width = sizeof(ScalarT);
       std::uint64_t store_len = 0, over_len = 0, owned_len = 0;
       for (size_t set=0; set<u0.size(); ++set) {
@@ -180,6 +198,7 @@ namespace MrHyDE {
       if (traj_.is_null() || owned != owned_) {
         traj_ = Teuchos::null;
         staging_ = Teuchos::null;
+        given_.clear();
         owned_ = owned;
         this->makeTrajectory();
       }
@@ -187,6 +206,17 @@ namespace MrHyDE {
         this->openFile(std::min(D, num_steps), store_len);
       }
       traj_->begin(num_steps, c, D);
+      // slots the trajectory dropped for a smaller checkpoint count go back to the pool, or are freed without one
+      std::vector<State> holding;
+      for (const State & u : given_) {
+        if (!unused(u)) {
+          holding.push_back(u);
+        }
+        else if (!pool_.is_null()) {
+          pool_->push_back(u);
+        }
+      }
+      given_.swap(holding);
 
       if (settings_.report && comm_->getRank() == 0) {
         const string storage = !distinct ? " (owned and overlapped maps agree)"
@@ -247,24 +277,35 @@ namespace MrHyDE {
              + ", disk reads " + std::to_string(disk_reads_);
     }
 
+    // Returns this trajectory's slots to the shared pool; any disk file is kept for the next begin.
+    void release() {
+      if (traj_.is_null()) {
+        return;
+      }
+      const std::uint64_t held = this->heldBytes();
+      std::uint64_t pooled = 0;
+      traj_ = Teuchos::null;
+      staging_ = Teuchos::null;
+      for (const State & u : given_) {
+        if (!pool_.is_null() && unused(u)) {
+          pool_->push_back(u);
+          pooled += bytesOf(u);
+        }
+      }
+      given_.clear();
+      if (settings_.report && comm_->getRank() == 0) {
+        cout << "**** Trajectory checkpointing release: kind " << kind_ << ", "
+             << (pool_.is_null() ? std::to_string(held) + " bytes freed"
+                                 : std::to_string(pooled) + " bytes returned to the slot pool") << " on rank 0" << endl;
+      }
+    }
+
   private:
 
     void makeTrajectory() {
       const bool owned = owned_;
-      auto make = [this, owned]() {
-        State u(owned_maps_.size());
-        for (size_t set=0; set<u.size(); ++set) {
-          u[set] = Teuchos::rcp(new LA_MultiVector(owned ? owned_maps_[set] : overlapped_maps_[set], num_vectors_[set]));
-        }
-        return u;
-      };
-      auto make_work = [this]() {
-        State u(overlapped_maps_.size());
-        for (size_t set=0; set<u.size(); ++set) {
-          u[set] = Teuchos::rcp(new LA_MultiVector(overlapped_maps_[set], num_vectors_[set]));
-        }
-        return u;
-      };
+      auto make = [this, owned]() { return this->take(owned ? owned_maps_ : overlapped_maps_); };
+      auto make_work = [this]() { return this->take(overlapped_maps_); };
       auto copy = [this](State & dst, const State & src) {
         for (size_t set=0; set<dst.size(); ++set) {
           this->transfer(set, dst[set], src[set]);
@@ -273,6 +314,46 @@ namespace MrHyDE {
       traj_ = Teuchos::rcp(new RevolveTrajectory<State>(make, copy, make_work));
       traj_->setDisk([this](const int slot, const State & u) { this->diskWrite(slot, u); },
                      [this](const int slot, State & u) { this->diskRead(slot, u); });
+    }
+
+    // A state on the given maps, from the pool when it holds one
+    State take(const std::vector<Teuchos::RCP<const LA_Map> > & maps) {
+      State u;
+      if (!pool_.is_null()) {
+        auto it = std::find_if(pool_->rbegin(), pool_->rend(), [&](const State & s) { return this->onMaps(s, maps); });
+        if (it != pool_->rend()) {
+          u = *it;
+          pool_->erase((it + 1).base());
+        }
+      }
+      if (u.empty()) {
+        for (size_t set=0; set<maps.size(); ++set) {
+          u.push_back(Teuchos::rcp(new LA_MultiVector(maps[set], num_vectors_[set])));
+        }
+      }
+      given_.push_back(u);
+      return u;
+    }
+
+    bool onMaps(const State & u, const std::vector<Teuchos::RCP<const LA_Map> > & maps) const {
+      bool same = u.size() == maps.size();
+      for (size_t set=0; same && set<u.size(); ++set) {
+        same = u[set]->getMap().get() == maps[set].get() && u[set]->getNumVectors() == num_vectors_[set];
+      }
+      return same;
+    }
+
+    // true when nothing but given_ holds u
+    static bool unused(const State & u) {
+      return std::all_of(u.begin(), u.end(), [](const vector_RCP & v) { return v.strong_count() == 1; });
+    }
+
+    static std::uint64_t bytesOf(const State & u) {
+      std::uint64_t len = 0;
+      for (const vector_RCP & v : u) {
+        len += v->getLocalLength()*v->getNumVectors();
+      }
+      return len*sizeof(ScalarT);
     }
 
     bool isOwned(const size_t set, const vector_RCP & v) const {
@@ -366,7 +447,7 @@ namespace MrHyDE {
       TEUCHOS_TEST_FOR_EXCEPTION(!(std::is_same<ScalarT,double>::value), std::runtime_error,
         "Error: Solver: Trajectory checkpointing: disk storage needs double precision.");
       if (owned_ && staging_.is_null()) {
-        staging_ = Teuchos::rcp(new LA_MultiVector(owned_maps_[0], num_vectors_[0]));
+        staging_ = this->take(owned_maps_)[0];
       }
       const bool reuse = file_ && file_->numSlots() >= static_cast<size_t>(slots) && file_->slotLength() == length;
       int mine = (reuse || length == 0) ? 1 : 0, all_reuse = 0;
@@ -430,6 +511,9 @@ namespace MrHyDE {
     std::vector<size_t> num_vectors_;
 
     Teuchos::RCP<RevolveTrajectory<State> > traj_;
+    std::vector<State> given_;             // states take() handed out that traj_ or staging_ still holds
+    // Slots shared by the state and tangent stores; one store uses them at a time, and begin counts them as held.
+    Teuchos::RCP<SlotPool> pool_;
     CheckpointDecision decision_;
     std::unique_ptr<TrajectoryFile> file_;
     vector_RCP staging_;                   // owned rows of one disk slot

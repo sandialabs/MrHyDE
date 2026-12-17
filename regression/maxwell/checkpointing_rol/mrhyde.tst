@@ -5,8 +5,8 @@ import sys, os, glob, shutil
 sys.path.append("../../scripts")
 from mrhyde_test_support import *
 sys.path.append("../../../scripts/data_processing")
-from parse_log import (trajectory_sweeps, rol_block, rol_without_sections, trust_region_rows, rol_initial_value,
-                       gradient_check_fd_column)
+from parse_log import (trajectory_sweeps, trajectory_events, rol_block, rol_without_sections, trust_region_rows,
+                       rol_initial_value, gradient_check_fd_column)
 
 # ==============================================================================
 # Parsing input
@@ -16,7 +16,8 @@ desc = ''' Trajectory checkpointing under ROL2 on the 1D Maxwell control problem
 trust-region step must print the stored run's lines, with the state and the
 tangent of the exact hessVec checkpointed in RAM, with only the tangent
 checkpointed, and with both on disk. Every reverse sweep must re-solve what the
-decision of its own forward sweep predicted. '''
+decision of its own forward sweep predicted, and no forward sweep may begin while
+the other kind's checkpointed store still holds the slots. '''
 
 its = mrhyde_test_support(desc)
 
@@ -82,6 +83,25 @@ def check_sweeps(name, lines, kinds, mode, resolves=None, disk=None, steps=N):
                    '' if disk is None else '(disk slots, writes, reads) = %s, ' % (disk,),
                    '' if resolves is None else ' = %d' % resolves, '' if not bad else '; first bad: %r' % (bad[0],)))
 
+# No forward sweep may begin while the other kind's checkpointed store holds the slots: a checkpointed state is
+# released before each tangent forward sweep and a checkpointed tangent before each state forward sweep.
+def check_releases(name, lines, kinds):
+  held, count, bad = set(), dict((k, 0) for k in kinds), []
+  for event, kind, _ in trajectory_events(lines):
+    if event == 'choice' and held - set([kind]):
+      bad.append('%s forward sweep began while %s held the slots' % (kind, ', '.join(sorted(held - set([kind])))))
+    if event == 'choice':
+      held.add(kind)
+    if event == 'release' and kind not in held:
+      bad.append('%s release with nothing recorded' % kind)
+    if event == 'release':
+      held.discard(kind)
+      count[kind] = count.get(kind, 0) + 1
+  ok = not bad and all(count[k] > 0 for k in kinds)
+  return report(ok, '%s: releases %s, no forward sweep while the other kind held the slots%s'
+                % (name, ', '.join('%s %d' % (k, count[k]) for k in sorted(count)),
+                   '' if not bad else '; first: ' + bad[0]))
+
 def check_disk_empty(name):
   left = os.listdir(DISK)
   return report(not left, '%s: trajectory files removed (%d left in %s)' % (name, len(left), DISK))
@@ -132,6 +152,7 @@ for name, block, kinds, mode, resolves in rol_cases:
   status += report(len(fd_ref) > 0 and fd == fd_ref,
                    '%s: gradient-check FD column (%d values) equal to stored' % (name, len(fd)))
   status += check_sweeps('ROL ' + name, lines, kinds, mode, resolves, (N, N, N - 1) if mode == 'disk' else None)
+  status += check_releases('ROL ' + name, lines, kinds)
   if mode == 'disk':
     status += check_disk_empty('ROL ' + name)
 

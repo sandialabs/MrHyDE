@@ -35,6 +35,8 @@ TRAJ_CHOICE = re.compile(r"\*\*\*\* Trajectory checkpointing choice: ([\w-]+), s
                          r"all ranks (\d+) owned and (\d+) overlapped, RAM headroom (-?\d+) bytes, budget bound by (.+)$")
 TRAJ_CHOICE_KEYS = ("mode", "steps", "checkpoints", "disk_slots", "predicted", "reason", "kind",
                     "state_bytes", "storage", "overlapped_bytes", "owned_total", "overlapped_total", "headroom", "bound")
+TRAJ_RELEASE = re.compile(r"\*\*\*\* Trajectory checkpointing release: kind (\w+), (\d+) bytes "
+                          r"(?:returned to the slot pool|freed) on rank 0")
 ROL_BANNERS = ("Gradient check", "Hessian-vector check", "Truncated CG Trust-Region Solver")
 ROL_END = "Optimization Terminated"
 ROL_ROW = re.compile(r"^\s*(\d+)\s+(%s)\s+(%s)" % (FLOAT, FLOAT))
@@ -243,6 +245,20 @@ def trajectory_sweeps(lines):
         summary = trajectory_summaries([line])
         if summary:
             out.append((last.get(summary[0]["kind"]), summary[0]))
+    return out
+
+
+def trajectory_events(lines):
+    """('choice' | 'sweep' | 'release', kind, bytes released or None) per trajectory line, in log order."""
+    out = []
+    for line in lines:
+        choice, summary, m = trajectory_choices([line]), trajectory_summaries([line]), TRAJ_RELEASE.search(line)
+        if choice:
+            out.append(("choice", choice[0]["kind"], None))
+        elif summary:
+            out.append(("sweep", summary[0]["kind"], None))
+        elif m:
+            out.append(("release", m.group(1), int(m.group(2))))
     return out
 
 

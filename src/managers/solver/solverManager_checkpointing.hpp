@@ -268,10 +268,15 @@ void SolverManager<Node>::setupTrajectoryCheckpointing() {
   if (ckpt_gradient && ckpt_hessian) {
     kind_settings.disk_budget_mb *= 0.5;
   }
+  // A single checkpointed kind has no other store to take its slots, so its release frees them.
+  Teuchos::RCP<typename TrajectoryStore<Node>::SlotPool> pool;
+  if (ckpt_gradient && ckpt_hessian) {
+    pool = Teuchos::rcp(new typename TrajectoryStore<Node>::SlotPool());
+  }
   state_store = Teuchos::rcp(new TrajectoryStore<Node>("state", ckpt_gradient, kind_settings, Comm,
-                                                       owned, overlapped, importers, owned_allowed));
+                                                       owned, overlapped, importers, owned_allowed, pool));
   tangent_store = Teuchos::rcp(new TrajectoryStore<Node>("tangent", ckpt_hessian, kind_settings, Comm,
-                                                         owned, overlapped, importers, owned_allowed));
+                                                         owned, overlapped, importers, owned_allowed, pool));
 }
 
 // ========================================================================================
@@ -284,6 +289,20 @@ Teuchos::RCP<TrajectoryStore<Node> > SolverManager<Node>::checkpointedTrajectory
     return store;
   }
   return Teuchos::null;
+}
+
+// ========================================================================================
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::releaseIdleForwardTrajectory() {
+  // The exact hessVec's tangent and second-order adjoint sweeps never read the state; gradient() reruns the
+  // forward sweep once the state is released.
+  Teuchos::RCP<TrajectoryStore<Node> > state = this->checkpointedTrajectory(false);
+  if (!state.is_null()) {
+    state->release();
+    forward_trajectory_released = true;
+  }
 }
 
 // ========================================================================================

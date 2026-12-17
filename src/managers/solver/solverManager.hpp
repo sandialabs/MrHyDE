@@ -352,6 +352,10 @@ public:
   // The state or tangent store when that kind is checkpointed, else null
   Teuchos::RCP<TrajectoryStore<Node> > checkpointedTrajectory(const bool tangent);
 
+  // Releases the checkpointed state trajectory before a tangent forward sweep, which never reads it
+  void releaseIdleForwardTrajectory();
+  bool forwardTrajectoryReleased() const { return forward_trajectory_released; }
+
   // Steps transientSolver's forward loop takes from start_time to end_time
   int countTimeSteps(const ScalarT & start_time, const ScalarT & end_time);
 
@@ -605,6 +609,7 @@ public:
   TrajectorySettings ckpt_settings;
   bool ckpt_gradient = false;    // checkpoint the state trajectory u
   bool ckpt_hessian = false;     // checkpoint the tangent trajectory du of the exact hessVec
+  bool forward_trajectory_released = false;   // the checkpointed state trajectory was released for a tangent sweep
   Teuchos::RCP<TrajectoryStore<Node> > state_store, tangent_store;
   vector<vector<vector_RCP> > recompute_history;   // step history for takeForwardStep during a recompute
 

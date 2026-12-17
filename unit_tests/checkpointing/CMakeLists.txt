@@ -1,5 +1,5 @@
-# Unit tests for trajectory checkpointing: the Revolve and two-level schedules, the trajectory file, the chooser
-# and the memory query. Only the memory tests need MPI; none links Trilinos.
+# Unit tests for trajectory checkpointing: the Revolve and two-level schedules, the trajectory file, the chooser,
+# the memory query and the stores' slot pool. The memory and pool tests need MPI; only the pool test links Trilinos.
 
 INCLUDE_DIRECTORIES ( ./
   ../../src/tools
@@ -77,3 +77,17 @@ ELSE()
 ENDIF()
 ADD_TEST(NAME checkpointing_memory_info_np1 COMMAND ${CHECKPOINTING_MPIEXEC} -n 1 $<TARGET_FILE:memory_info>)
 ADD_TEST(NAME checkpointing_memory_info_np2 COMMAND ${CHECKPOINTING_MPIEXEC} -n 2 $<TARGET_FILE:memory_info>)
+
+ADD_EXECUTABLE(slot_pool
+slot_pool.cpp)
+
+TARGET_INCLUDE_DIRECTORIES(slot_pool PRIVATE ../../src ../../src/managers/solver
+  ${Trilinos_INCLUDE_DIRS} ${Trilinos_TPL_INCLUDE_DIRS})
+TARGET_LINK_LIBRARIES(slot_pool ${Trilinos_LIBRARIES} ${Trilinos_TPL_LIBRARIES})
+
+# the Trilinos headers need C++20
+SET_TARGET_PROPERTIES(slot_pool PROPERTIES
+  CXX_STANDARD 20
+  CXX_STANDARD_REQUIRED ON)
+
+ADD_TEST(NAME checkpointing_slot_pool COMMAND ${CHECKPOINTING_MPIEXEC} -n 2 $<TARGET_FILE:slot_pool>)
