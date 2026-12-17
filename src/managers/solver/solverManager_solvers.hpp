@@ -1090,3 +1090,62 @@ void SolverManager<Node>::matrixFreePCG(const size_t & set, vector_RCP & b, vect
     cout << " *******     Iter: " << iter << "   " << "rnorm = " << rnorm[0]/r0 << endl;
   }
 }
+
+// ========================================================================================
+// x = wt*P q(D^-1 M) D^-1 P rhs: Chebyshev semi-iteration on [lo, hi] from x = 0, so a fixed linear map; rhs is overwritten
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::chebyshevMassInverse(const size_t & set, const ExplicitMassInverse & minv,
+                                               const ScalarT & wt, vector_RCP & rhs, vector_RCP & x) {
+  typedef typename Node::execution_space LA_exec;
+  const ScalarT theta = 0.5*(minv.hi + minv.lo), delta = 0.5*(minv.hi - minv.lo);
+  auto fixed = explicitFixedDOF[set];
+  {
+    auto r_v = rhs->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
+    auto x_v = x->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
+    auto dm = diagMass[set]->template getLocalView<LA_device>(Tpetra::Access::ReadOnly);
+    // The masked 1/D keeps x and every search direction zero on fixed DOFs, so M acts as its free block
+    parallel_for("explicit Chebyshev start", RangePolicy<LA_exec>(0,r_v.extent(0)), MRHYDE_LAMBDA (const int k) {
+      r_v(k,0) *= wt;
+      x_v(k,0) = fixed(k) ? 0.0 : r_v(k,0)/(theta*dm(k,0));
+    });
+  }
+  if (minv.degree == 1) {
+    return;
+  }
+  vector<vector_RCP> & work = explicitChebWork[set];
+  vector_RCP d = work[0], q = work[1];
+  vector_RCP d_over = work.size() > 2 ? work[2] : d, q_over = work.size() > 2 ? work[3] : q;
+  d->assign(*x);
+  ScalarT rho = delta/theta;
+  for (int j=1; j<minv.degree; ++j) {
+    if (assembler->matrix_free) {
+      if (linalg->getHaveOverlapped()) {
+        linalg->importVectorToOverlapped(set, d_over, d);
+      }
+      q_over->putScalar(0.0);
+      assembler->applyMassMatrixFree(set, d_over, q_over);
+      if (linalg->getHaveOverlapped()) {
+        linalg->exportVectorFromOverlapped(set, q, q_over);
+      }
+    }
+    else {
+      explicitMass[set]->apply(*d, *q);
+    }
+    const ScalarT rho_new = 1.0/(2.0*theta/delta - rho), c1 = rho_new*rho, c2 = 2.0*rho_new/delta;
+    rho = rho_new;
+    {
+      auto r_v = rhs->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
+      auto d_v = d->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
+      auto x_v = x->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
+      auto q_v = q->template getLocalView<LA_device>(Tpetra::Access::ReadOnly);
+      auto dm = diagMass[set]->template getLocalView<LA_device>(Tpetra::Access::ReadOnly);
+      parallel_for("explicit Chebyshev step", RangePolicy<LA_exec>(0,r_v.extent(0)), MRHYDE_LAMBDA (const int k) {
+        r_v(k,0) -= q_v(k,0);
+        d_v(k,0) = c1*d_v(k,0) + (fixed(k) ? 0.0 : c2*r_v(k,0)/dm(k,0));
+        x_v(k,0) += d_v(k,0);
+      });
+    }
+  }
+}

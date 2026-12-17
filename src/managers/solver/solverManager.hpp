@@ -71,13 +71,17 @@ struct ExplicitSplitConfig {
 
 // Mass inverse of one physics set in the explicit update (SolverManager::applyExplicitMassInverse), fixed at setup.
 struct ExplicitMassInverse {
-  enum class Mode { Lumped, MatrixFreePCG, PCG, L2 };   // L2: LinearAlgebraInterface::linearSolverL2
+  enum class Mode { Lumped, MatrixFreePCG, PCG, L2, Chebyshev };   // L2: LinearAlgebraInterface::linearSolverL2
   Mode mode = Mode::Lumped;
   bool direct = false;            // the L2 solver is direct
   ScalarT tol = 0.0;              // tolerance and iteration limit of the iterative modes
   int maxit = 0;
+  ScalarT lo = 1.0, hi = 1.0;     // Chebyshev: bounds on eig(D^-1 M), D = diagMass, from the element masses
+  int degree = 1;                 // Chebyshev: degree of the residual polynomial (degree-1 mass applies)
+  ScalarT eps = 0.0;              // Chebyshev: relative error bound, max(1/T_k, 10 k u)
+  Teuchos::RCP<Teuchos::Time> timer;   // applyExplicitMassInverse on this set, every mode
   bool exactlyLinear() const {
-    return mode == Mode::Lumped || (mode == Mode::L2 && direct) || tol <= 1.0e-12;
+    return mode == Mode::Lumped || mode == Mode::Chebyshev || (mode == Mode::L2 && direct) || tol <= 1.0e-12;
   }
 };
 
@@ -413,7 +417,7 @@ public:
    * @param[in,out] rhs Right-hand side (owned map; overwritten)
    * @param[out] x Result (owned map)
    * @param[in] stage Stage of the weight b(stage)
-   * @return false, with x = 0, if P rhs is zero
+   * @return false, with x = 0, if P rhs is zero (never in Chebyshev mode)
    */
   bool applyExplicitMassInverse(const size_t & set, vector_RCP & rhs, vector_RCP & x, const size_t & stage = 0);
 
@@ -523,6 +527,9 @@ public:
    */
   void matrixFreePCG(const size_t & set, vector_RCP & b, vector_RCP & x, vector_RCP & Minv,
                      const ScalarT & tol, const int & maxiter);
+
+  void chebyshevMassInverse(const size_t & set, const ExplicitMassInverse & minv,
+                            const ScalarT & wt, vector_RCP & rhs, vector_RCP & x);
   
   void setForwardStates(vector<vector<vector_RCP> > & fwd_states);
   
@@ -648,6 +655,7 @@ public:
   vector<Kokkos::View<bool*,LA_device> > explicitFixedDOF; // Fixed DOF flags on the owned map per set
   vector<GO> explicitNumFixedDOF;                          // Global number of fixed DOFs per set
   vector<ExplicitMassInverse> explicitMassInv;             // Mass inverse per set, set by setupExplicitSplit
+  vector<vector<vector_RCP> > explicitChebWork;            // Chebyshev workspace per set: d, q, then their overlapped copies
   
   Teuchos::RCP<LA_MultiVector> diagParamMass; // Diagonal mass for parameters
   matrix_RCP paramMass;                      // Parameter mass matrix

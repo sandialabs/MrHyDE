@@ -12,6 +12,7 @@
 //   S symmetric:  <r_E^lin(x1, 0), x2> = <x1, r_E^lin(x2, 0)>
 //   F^T:          <-(1/eps) F^T x, d> = <x, r_E^lin(0, 0; d)>
 //   M symmetric:  <dt M^{-1} a, b> = <a, dt M^{-1} b>
+//   mass check:   |P(wt a - M x)|_{D^-1} <= eps |wt P a|_{D^-1}, x the Chebyshev apply of a (Chebyshev sets only)
 //   CFL:          dt^2 lambda_max(M_E^{-1} K M_B^{-1} C)/(mu eps) <= 4 (symplectic Euler stability)
 //   averaged loss: (M~_E - M_E) E^N vs -(dt/2) r_E^lin(E^N, 0) at the final state, which has reached the
 //                 conductive region; they differ because M_c uses element averages of sigma/eps and the mass
@@ -116,6 +117,21 @@ void SolverManager<Node>::checkExplicitAdjointOperators(const size_t numFwdSteps
     }
   }
 
+  // Sum over owned free DOFs of v_i^2/diagMass_i, over all ranks (fixed rows hold a stale diagonal)
+  auto invDiagNorm2 = [&](const size_t & set, vector_RCP & v) {
+    typedef typename Node::execution_space LA_exec;
+    auto v_v = v->template getLocalView<LA_device>(Tpetra::Access::ReadOnly);
+    auto dm = diagMass[set]->template getLocalView<LA_device>(Tpetra::Access::ReadOnly);
+    auto fixed = explicitFixedDOF[set];
+    ScalarT loc = 0.0, glob = 0.0;
+    parallel_reduce("explicit mass check", RangePolicy<LA_exec>(0,v_v.extent(0)),
+                    MRHYDE_LAMBDA (const int k, ScalarT & s) {
+      s += fixed(k) ? 0.0 : v_v(k,0)*v_v(k,0)/dm(k,0);
+    }, loc);
+    Teuchos::reduceAll(*Comm, Teuchos::REDUCE_SUM, 1, &loc, &glob);
+    return glob;
+  };
+  vector<ScalarT> relMass(2, -1.0);
   vector<ScalarT> lhsM(2), rhsM(2);
   for (size_t set=0; set<2; ++set) {
     vector_RCP a = (set == 0) ? x1 : y1, b = (set == 0) ? x2 : y2;
@@ -126,6 +142,34 @@ void SolverManager<Node>::checkExplicitAdjointOperators(const size_t numFwdSteps
     this->applyExplicitMassInverse(set, r, xb);
     lhsM[set] = dotp(xa, b);
     rhsM[set] = dotp(a, xb);
+    if (explicitMassInv[set].mode == ExplicitMassInverse::Mode::Chebyshev) {
+      ScalarT wt = deltat*butcher_b[set](0);
+      vector_RCP q = linalg->getNewVector(set);
+      assembler->updatePhysicsSet(set);
+      if (assembler->matrix_free) {
+        vector_RCP xo = linalg->getNewOverlappedVector(set), qo = linalg->getNewOverlappedVector(set);
+        toOverlapped(set, xo, xa);
+        qo->putScalar(0.0);
+        assembler->applyMassMatrixFree(set, xo, qo);
+        if (have_over) {
+          q->putScalar(0.0);
+          linalg->exportVectorFromOverlapped(set, q, qo);
+        }
+        else {
+          q->assign(*qo);
+        }
+      }
+      else {
+        explicitMass[set]->apply(*xa, *q);
+      }
+      r->assign(*a);
+      r->scale(wt);
+      this->zeroExplicitFixedDOFs(set, r);
+      // The residual on fixed rows is not part of the map (it differs between the two paths)
+      q->update(1.0, *r, -1.0);
+      this->zeroExplicitFixedDOFs(set, q);
+      relMass[set] = std::sqrt(invDiagNorm2(set, q)/invDiagNorm2(set, r));
+    }
   }
   // Averaged loss at the final state: (M~_E - M_E) E^N, with M_E from the mass apply with the loss
   // weights switched off, against the loss term of the residual, -(dt/2) r_E^lin(E^N, 0). Fixed DOFs are
@@ -323,7 +367,14 @@ void SolverManager<Node>::checkExplicitAdjointOperators(const size_t numFwdSteps
     cout << "[EXPLICIT-ADJOINT-CHECK] S symmetric  : " << lhsS << "  " << rhsS << "  rel diff " << rel(lhsS,rhsS) << endl;
     cout << "[EXPLICIT-ADJOINT-CHECK] F^T          : " << lhsF << "  " << rhsF << "  rel diff " << rel(lhsF,rhsF) << endl;
     cout << "[EXPLICIT-ADJOINT-CHECK] M_E^-1 symm. : " << lhsM[0] << "  " << rhsM[0] << "  rel diff " << rel(lhsM[0],rhsM[0]) << endl;
-    cout << "[EXPLICIT-ADJOINT-CHECK] M_B^-1 symm. : " << lhsM[1] << "  " << rhsM[1] << "  rel diff " << rel(lhsM[1],rhsM[1]) << endl << endl;
+    cout << "[EXPLICIT-ADJOINT-CHECK] M_B^-1 symm. : " << lhsM[1] << "  " << rhsM[1] << "  rel diff " << rel(lhsM[1],rhsM[1]) << endl;
+    for (size_t set=0; set<2; ++set) {
+      if (relMass[set] >= 0.0) {
+        cout << "[EXPLICIT-MASS-CHECK] set " << setnames[set] << ": |P(wt a - M x)|_D^-1 / |wt P a|_D^-1 = "
+             << relMass[set] << "  bound " << explicitMassInv[set].eps << endl;
+      }
+    }
+    cout << endl;
   }
 }
 

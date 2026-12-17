@@ -868,6 +868,125 @@ void AssemblyManager<Node>::applyMassMatrixFree(const size_t & set, const vector
 // ========================================================================================
 
 template<class Node>
+bool AssemblyManager<Node>::getElementMassEigs(const size_t & set, vector<ScalarT> & elo, vector<ScalarT> & ehi) {
+  Teuchos::TimeMonitor localtimer(*mass_eigs_timer);
+  bool shared = false;
+  Teuchos::LAPACK<int,ScalarT> lapack;
+  auto extremes = [&lapack](vector<ScalarT> & A, const int n, ScalarT & lo, ScalarT & hi) {
+    lo = -1.0;
+    hi = 0.0;
+    vector<ScalarT> s(n), w(n), work(3*n);
+    for (int i=0; i<n; ++i) {
+      if (!(A[i*n+i] > 0.0)) {
+        return;
+      }
+      s[i] = 1.0/std::sqrt(A[i*n+i]);
+    }
+    for (int i=0; i<n; ++i) {
+      for (int j=0; j<n; ++j) {
+        A[i*n+j] *= s[i]*s[j];
+      }
+    }
+    int info = 0;
+    lapack.SYEV('N', 'U', n, A.data(), n, w.data(), work.data(), (int)work.size(), &info);
+    bool finite = (info == 0);
+    for (int i=0; i<n; ++i) {
+      finite = finite && std::isfinite(w[i]);
+    }
+    if (finite) {
+      hi = w[n-1];
+      lo = w[0] > n*std::numeric_limits<ScalarT>::epsilon()*w[n-1] ? w[0] : -1.0;
+    }
+  };
+  for (size_t block=0; block<groups.size(); ++block) {
+    if (groups[block].size() == 0) {
+      continue;
+    }
+    if (groupData[block]->use_mass_database && groupData[block]->use_sparse_mass) {
+      // The full padded arrays (padding holds value 0): the host copy of the row counts is not reliable
+      auto vals = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), groupData[block]->sparse_database_mass[set]->getValues());
+      auto cols = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), groupData[block]->sparse_database_mass[set]->getColumns());
+      const int n = vals.extent(1);
+      if (n == 0) {
+        continue;
+      }
+      vector<ScalarT> mlo(vals.extent(0)), mhi(vals.extent(0)), A(n*n);
+      for (size_t m=0; m<vals.extent(0); ++m) {
+        std::fill(A.begin(), A.end(), 0.0);
+        for (int i=0; i<n; ++i) {
+          for (size_t k=0; k<vals.extent(2); ++k) {
+            A[i*n+cols(m,i,k)] += vals(m,i,k);
+          }
+        }
+        extremes(A, n, mlo[m], mhi[m]);
+      }
+      vector<LO> row(n);
+      for (size_t grp=0; grp<groups[block].size(); ++grp) {
+        // The sparse diagonal of getWeightedMass assumes distinct global DOFs on each element
+        auto LIDs = groups[block][grp]->LIDs_host[set];
+        auto index = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), groups[block][grp]->basis_index);
+        for (size_t e=0; e<groups[block][grp]->numElem; ++e) {
+          for (int i=0; i<n; ++i) {
+            row[i] = LIDs(e,i);
+          }
+          std::sort(row.begin(), row.end());
+          shared = shared || std::adjacent_find(row.begin(), row.end()) != row.end();
+          elo.push_back(mlo[index(e)]);
+          ehi.push_back(mhi[index(e)]);
+        }
+      }
+    }
+    else {
+      // Sign flips of the oriented basis are a similarity, so database entries give the element eigenvalues
+      const ScalarT * entries = nullptr;
+      vector<ScalarT> mlo, mhi, A;
+      for (size_t grp=0; grp<groups[block].size(); ++grp) {
+        const CompressedView<View_Sc3> & cmass = groups[block][grp]->local_mass[set];
+        const int n = cmass.getView().extent(1);
+        if (n == 0) {
+          continue;
+        }
+        if (cmass.getView().data() != entries) {
+          auto mass = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), cmass.getView());
+          mlo.assign(mass.extent(0), 0.0);
+          mhi.assign(mass.extent(0), 0.0);
+          A.resize(n*n);
+          for (size_t m=0; m<mass.extent(0); ++m) {
+            for (int i=0; i<n; ++i) {
+              for (int j=0; j<n; ++j) {
+                A[i*n+j] = mass(m,i,j);
+              }
+            }
+            extremes(A, n, mlo[m], mhi[m]);
+          }
+          entries = cmass.getView().data();
+        }
+        vector<LO> entry(groups[block][grp]->numElem);
+        if (cmass.getHaveKey()) {
+          auto key = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), cmass.getKey());
+          for (size_t e=0; e<entry.size(); ++e) {
+            entry[e] = key(e);
+          }
+        }
+        else {
+          for (size_t e=0; e<entry.size(); ++e) {
+            entry[e] = e;
+          }
+        }
+        for (size_t e=0; e<entry.size(); ++e) {
+          elo.push_back(mlo[entry[e]]);
+          ehi.push_back(mhi[entry[e]]);
+        }
+      }
+    }
+  }
+  return shared;
+}
+
+// ========================================================================================
+// ========================================================================================
+
+template<class Node>
 void AssemblyManager<Node>::getWeightVector(const size_t & set, vector_RCP & wts) {
   
   Teuchos::TimeMonitor localtimer(*set_init_timer);

@@ -11,6 +11,7 @@
 template<class Node>
 bool SolverManager<Node>::applyExplicitMassInverse(const size_t & set, vector_RCP & rhs, vector_RCP & x,
                                                    const size_t & stage) {
+  Teuchos::TimeMonitor localtimer(*explicitMassInv[set].timer);
 
   // The (matrix-free) mass operators use the current physics set of the assembler
   assembler->updatePhysicsSet(set);
@@ -22,13 +23,19 @@ bool SolverManager<Node>::applyExplicitMassInverse(const size_t & set, vector_RC
   // owning its boundary side does not flag it, and the export sums its value in: P zeroes the owned fixed rows
   this->zeroExplicitFixedDOFs(set, rhs);
 
+  const ExplicitMassInverse & minv = explicitMassInv[set];
+  // No norm check: the polynomial maps zero to zero, and the apply stays free of global reductions
+  if (minv.mode == ExplicitMassInverse::Mode::Chebyshev) {
+    this->chebyshevMassInverse(set, minv, wt, rhs, x);
+    return true;
+  }
+
   Teuchos::Array<typename Teuchos::ScalarTraits<ScalarT>::magnitudeType> rnorm(1);
   rhs->norm2(rnorm);
   if (rnorm[0] <= 1.0e-100) {
     return false;
   }
 
-  const ExplicitMassInverse & minv = explicitMassInv[set];
   if (minv.mode != ExplicitMassInverse::Mode::Lumped) {
     rhs->scale(wt);
     if (minv.mode == ExplicitMassInverse::Mode::MatrixFreePCG) {

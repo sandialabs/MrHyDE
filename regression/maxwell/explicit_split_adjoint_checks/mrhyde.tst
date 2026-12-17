@@ -17,7 +17,7 @@ def sh(cmd):
 desc = ''' AD-free adjoint of the fully explicit E/B split (3D Maxwell, 9-block z-slab on
 4 ranks, HCURL control in two blocks, absorbing sigma at both ends, EM-energy objective
 plus L2 and curl regularization, 25 steps; a current pulse in the middle block, multiplied
-by src_gate). Nine decks:
+by src_gate). Eleven decks:
   flag         explicit split second order: true, PEC z ends
   fwe_pec      first-order split, PEC z ends
   fwe_natural  first-order split, no Dirichlet condition
@@ -36,6 +36,10 @@ by src_gate). Nine decks:
                fwe_pec with both regularization weights 0
   fwe_pec_lumped
                fwe_pec with 'lump mass: true', which lumps the state mass
+  fwe_pec_cheb fwe_pec with 'mass inverse: Chebyshev' at 'linear TOL: 1.0e-7'
+               (degree 1 on the diagonal E mass, 13 on B)
+  flag_cheb4   flag with the Chebyshev mass inverse of degree 4 and the Gauss E
+               mass, so the fixed-DOF mask acts inside the recurrence
 Each must pass, at round-off:
   [GRAD-CHECK] (central differences)       best rel_err <= 1e-8 (fwe_pec_noreg: 1e-11)
                                            at a step h > 0
@@ -47,7 +51,9 @@ Each must pass, at round-off:
   forward E step lines                     |dE| > 0, also at zero control (the source is on)
   [EXPLICIT-SRC-GATE]                      printed once: with src_gate = 0 the residual at
                                            zero state and control vanished at every step
-Six guard decks are fwe_pec with one input the explicit adjoint cannot handle; each must
+  [EXPLICIT-MASS] degree per set as listed in DEGREES, and every
+  [EXPLICIT-MASS-CHECK] residual at most its printed bound (Chebyshev decks)
+Nine guard decks are fwe_pec with one input the explicit adjoint cannot handle; each must
 exit nonzero within 300 s and print its message:
   guard_srcgate    the source not multiplied by src_gate
   guard_objective  an integrated-response objective
@@ -57,6 +63,10 @@ exit nonzero within 300 s and print its message:
                    'use custom PCG: false')
   guard_rows       a regularizer Riesz map whose blocks leave out the control block
                    eblock-0_0_5
+  guard_cheblump   the Chebyshev mass inverse with 'lump mass: true'
+  guard_chebsparse the Chebyshev mass inverse with an assembled mass and the sparse
+                   mass database
+  guard_chebname   'mass inverse: chebyshev' in lower case
 The objective is quadratic in the control, so the secant identity checks hessVec
 exactly; the finite-difference Hessian-vector table and the Hessian symmetry check are
 left to the longer version of this test in
@@ -134,13 +144,34 @@ def bar(text, grad_tol=1e-8):
   info['operator worst'] = worst
   return fails, info
 
+DEGREES = {'fwe_pec_cheb': {'Eeqn': 1, 'Beqn': 13}, 'flag_cheb4': {'Eeqn': 4, 'Beqn': 4}}
+
+def cheb_checks(name, text):
+  """Chebyshev decks: the degree per set, and every [EXPLICIT-MASS-CHECK] residual within its printed bound."""
+  fails = []
+  deg = {m.group(1): int(m.group(2)) for m in
+         re.finditer(r'\[EXPLICIT-MASS\] Chebyshev mass inverse on set (\w+): .*degree (\d+)', text)}
+  if deg != DEGREES[name]:
+    fails.append('degrees %s, expected %s' % (deg, DEGREES[name]))
+  seen = set()
+  for m in re.finditer(r'\[EXPLICIT-MASS-CHECK\] set (\w+): .* = ' + NUM + r'\s+bound ' + NUM, text):
+    seen.add(m.group(1))
+    if not fl(m.group(2)) <= fl(m.group(3))*(1 + 1e-6):   # both printed to 10 digits
+      fails.append('mass check %s: %s > bound %s' % (m.group(1), m.group(2), m.group(3)))
+  if seen != set(DEGREES[name]):
+    fails.append('[EXPLICIT-MASS-CHECK] lines for %s, expected %s' % (sorted(seen), sorted(DEGREES[name])))
+  return fails
+
 GRAD_TOL = {'fwe_pec_noreg': 1e-11}
 sh('rm -f riesz.mm')
 for name in ('flag', 'fwe_pec', 'fwe_natural', 'fwe_pec_rows', 'fwe_pec_rows_wide',
-             'fwe_pec_toplevel', 'fwe_pec_p', 'fwe_pec_noreg', 'fwe_pec_lumped'):
+             'fwe_pec_toplevel', 'fwe_pec_p', 'fwe_pec_noreg', 'fwe_pec_lumped', 'fwe_pec_cheb', 'flag_cheb4'):
   log = 'mrhyde_%s.log' % name
   rc = sh('mpiexec -n 4 ../../mrhyde input_%s.yaml > %s 2>&1' % (name, log))
-  fails, info = bar(open(log, errors='replace').read(), GRAD_TOL.get(name, 1e-8))
+  text = open(log, errors='replace').read()
+  fails, info = bar(text, GRAD_TOL.get(name, 1e-8))
+  if name in DEGREES:
+    fails += cheb_checks(name, text)
   if rc != 0:
     fails.insert(0, 'exit %d' % rc)
   print('%s  %-12s %s' % ('pass' if not fails else 'FAIL', name,
@@ -168,6 +199,10 @@ GUARDS = [
   ('guard_belosmass', "'Solver: use custom PCG: true', 'Solver: matrix free: true' or 'Solver: lump mass: true'"),
   ('guard_rows', "the explicit split adjoint's gradient is nonzero on these other blocks; list them in "
                  "'Postprocess: Objective functions: RegObj: blocks'"),
+  ('guard_cheblump', "'Solver: mass inverse: Chebyshev' needs 'Solver: lump mass: false'"),
+  ('guard_chebsparse', "'Solver: mass inverse: Chebyshev' with 'Solver: matrix free: false' needs "
+                       "'Solver: sparse mass format: false' or 'Solver: use mass database: false'"),
+  ('guard_chebname', "'Solver: mass inverse' must be 'solve' or 'Chebyshev', got 'chebyshev'"),
 ]
 for name, msg in GUARDS:
   log = 'mrhyde_%s.log' % name

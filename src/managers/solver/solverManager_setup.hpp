@@ -1263,7 +1263,7 @@ void SolverManager<Node>::setupExplicitMassConstraints() {
 }
 
 // ========================================================================================
-// Deck data only, so every rank throws or none does.
+// Deck data and reduced mesh data only, so every rank throws or none does.
 // ========================================================================================
 
 template<class Node>
@@ -1284,11 +1284,92 @@ void SolverManager<Node>::setupExplicitSplit() {
     minv.direct = linalg->context_L2[set]->use_direct;
     minv.tol = explicit_cfg.mass_tol;
     minv.maxit = explicit_cfg.mass_maxit;
+    minv.timer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::SolverManager::applyExplicitMassInverse() - " + setnames[set]);
     explicitMassInv.push_back(minv);
   }
   const Teuchos::ParameterList & solver_list = settings->sublist("Solver");
   explicit_cfg.operator_check = solver_list.isParameter("explicit adjoint operator check") &&
                                 solver_list.get<bool>("explicit adjoint operator check");
+  // 'Solver: mass inverse: Chebyshev': a fixed polynomial in D^-1 M replaces the mass solve (chebyshevMassInverse)
+  string inverse = solver_list.isParameter("mass inverse") ? solver_list.get<string>("mass inverse") : "solve";
+  TEUCHOS_TEST_FOR_EXCEPTION(inverse != "solve" && inverse != "Chebyshev", std::runtime_error,
+                             "Error: 'Solver: mass inverse' must be 'solve' or 'Chebyshev', got '" + inverse + "'");
+  explicitChebWork = vector<vector<vector_RCP> >(setnames.size());
+  if (inverse == "Chebyshev") {
+    TEUCHOS_TEST_FOR_EXCEPTION(assembler->lump_mass, std::runtime_error,
+                               "Error: 'Solver: mass inverse: Chebyshev' needs 'Solver: lump mass: false'");
+    // The same predicate as the mass apply: the sparse database exists only with both flags
+    bool sparse_db = false;
+    for (size_t block=0; block<assembler->groupData.size(); ++block) {
+      sparse_db = sparse_db || (assembler->groupData[block]->use_mass_database && assembler->groupData[block]->use_sparse_mass);
+    }
+    TEUCHOS_TEST_FOR_EXCEPTION(sparse_db && !assembler->matrix_free, std::runtime_error,
+                               "Error: 'Solver: mass inverse: Chebyshev' with 'Solver: matrix free: false' needs "
+                               "'Solver: sparse mass format: false' or 'Solver: use mass database: false' "
+                               "(the sparse mass database does not fill the assembled mass)");
+    int forced = solver_list.isParameter("Chebyshev degree") ? solver_list.get<int>("Chebyshev degree") : 0;
+    const size_t nsets = setnames.size();
+    // Element bounds (Wathen 1987) hold for diagMass, which sums the element diagonals
+    vector<vector<ScalarT> > elo(nsets), ehi(nsets);
+    vector<ScalarT> local(3*nsets), global(3*nsets);
+    for (size_t set=0; set<nsets; ++set) {
+      bool shared = assembler->getElementMassEigs(set, elo[set], ehi[set]);
+      local[3*set] = elo[set].empty() ? -DBL_MAX : -*std::min_element(elo[set].begin(), elo[set].end());
+      local[3*set+1] = ehi[set].empty() ? -DBL_MAX : *std::max_element(ehi[set].begin(), ehi[set].end());
+      local[3*set+2] = shared ? 1.0 : 0.0;
+    }
+    Teuchos::reduceAll(*Comm, Teuchos::REDUCE_MAX, (int)local.size(), local.data(), global.data());
+    // Elements with an eigenvalue within 10% of an end of the interval, and all elements
+    vector<ScalarT> count(2*nsets, 0.0), gcount(2*nsets, 0.0);
+    for (size_t set=0; set<nsets; ++set) {
+      for (size_t e=0; e<elo[set].size(); ++e) {
+        count[2*set] += (ehi[set][e] > 0.9*global[3*set+1] || elo[set][e] < -global[3*set]/0.9) ? 1.0 : 0.0;
+      }
+      count[2*set+1] = elo[set].size();
+    }
+    Teuchos::reduceAll(*Comm, Teuchos::REDUCE_SUM, (int)count.size(), count.data(), gcount.data());
+    for (size_t set=0; set<nsets; ++set) {
+      ExplicitMassInverse & minv = explicitMassInv[set];
+      minv.mode = ExplicitMassInverse::Mode::Chebyshev;
+      minv.lo = -global[3*set];
+      minv.hi = global[3*set+1];
+      TEUCHOS_TEST_FOR_EXCEPTION(!(minv.lo > 0.0 && minv.hi < DBL_MAX), std::runtime_error,
+                                 "Error: the Chebyshev mass inverse of physics set " + setnames[set] +
+                                 " needs positive definite element masses, got eig(D_e^-1 M_e) in [" +
+                                 std::to_string(minv.lo) + ", " + std::to_string(minv.hi) + "]");
+      TEUCHOS_TEST_FOR_EXCEPTION(global[3*set+2] > 0.0, std::runtime_error,
+                                 "Error: the Chebyshev mass inverse of physics set " + setnames[set] +
+                                 " needs 'Solver: sparse mass format: false' on this mesh: an element has two DOFs "
+                                 "that are one global DOF (a periodic direction one element wide)");
+      ScalarT bound = (minv.hi - minv.lo)/(minv.hi + minv.lo);
+      // D^-1 M = I on every element: degree 1 is exact
+      if (minv.hi - minv.lo > 1.0e-12*minv.hi) {
+        ScalarT sigma = (minv.hi + minv.lo)/(minv.hi - minv.lo);
+        // Below 1e-14 the recurrence's round-off dominates; a tolerance >= 1 asks for degree 1
+        ScalarT target = std::min(std::max(minv.tol, (ScalarT)1.0e-14), (ScalarT)1.0);
+        minv.degree = forced > 0 ? forced : std::max(1, (int)std::ceil(std::acosh(1.0/target)/std::acosh(sigma)));
+        bound = 1.0/std::cosh(minv.degree*std::acosh(sigma));
+      }
+      // 1/T_k holds in exact arithmetic; the recurrence adds about k unit round-offs
+      minv.eps = std::max(bound, 5.0*minv.degree*std::numeric_limits<ScalarT>::epsilon());
+      if (minv.degree > 1) {
+        explicitChebWork[set] = {linalg->getNewVector(set), linalg->getNewVector(set)};
+        if (assembler->matrix_free && linalg->getHaveOverlapped()) {
+          explicitChebWork[set].push_back(linalg->getNewOverlappedVector(set));
+          explicitChebWork[set].push_back(linalg->getNewOverlappedVector(set));
+        }
+      }
+      if (Comm->getRank() == 0 && (verbosity >= 5 || explicit_cfg.operator_check)) {
+        std::ostringstream line;
+        line << std::scientific << std::setprecision(10) << "[EXPLICIT-MASS] Chebyshev mass inverse on set "
+             << setnames[set] << ": eig(D^-1 M) in [" << minv.lo << ", " << minv.hi << "] from "
+             << (long long)gcount[2*set] << " of " << (long long)gcount[2*set+1]
+             << " elements (within 10% of an end), degree " << minv.degree << " (" << minv.degree-1
+             << " mass applies), relative error <= " << std::setprecision(3) << minv.eps;
+        cout << line.str() << endl;
+      }
+    }
+  }
   explicit_cfg.adjoint = (solver_type == "transient" && !postproc.is_null() && this->adjointRequested());
 
   // The second-order split adds the E-only end terms of its objective at the first and last time step

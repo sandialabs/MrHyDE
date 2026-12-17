@@ -28,7 +28,10 @@ the second-order split, on a problem where that feature decides the order of E:
   flag_lossy              explicit split second order, sigma 1     E ~ h^2
 B (Raviart-Thomas, lowest order) is first order in space in every case. E (Nedelec)
 is second order in space on this aligned mesh, so its rate shows the time order.
-Errors are also compared with recorded values (relative 1e-4; the log prints 6 digits). '''
+Errors are also compared with recorded values (relative 1e-4; the log prints 6 digits).
+Each case runs twice: with the deck's mass solve and with 'mass inverse: Chebyshev' at
+B degree 17, against the same bands and recorded errors. The Chebyshev logs must also
+report degree 1 for E and 17 for B (they run at verbosity 5 to print it). '''
 
 its = mrhyde_test_support(desc)
 its.opts.verbose = True
@@ -72,6 +75,11 @@ GOLD = {
 
 ERR = re.compile(r'L2 norm of the error for (\w+) = ([-+0-9.eE]+|nan|inf)')
 
+# Each case runs again with the Chebyshev mass inverse at a fixed B degree of 17; 'linear TOL' stays, since it
+# also sets the L2 projection of E(0), and the errors must still match the recorded ones
+CHEB = r'\1\n    mass inverse: Chebyshev\n    Chebyshev degree: 17'
+CHEB_DEGREES = {'Eeqn': 1, 'Beqn': 17}
+
 def sub1(pattern, repl, text):
   """Replace the one line that matches pattern; stop if the deck does not have exactly one."""
   text, n = re.subn(pattern, repl, text, flags=re.M)
@@ -79,7 +87,7 @@ def sub1(pattern, repl, text):
     sys.exit('deck has %d lines matching %r, expected 1' % (n, pattern))
   return text
 
-def level_deck(name, n):
+def level_deck(name, n, cheb=False):
   text = open('input_%s.yaml' % name).read()
   T = float(re.search(r'^    final time: *([-+0-9.eE]+)', text, re.M).group(1))
   steps = int(math.ceil(T / (COURANT / n) - 1e-9))
@@ -87,7 +95,10 @@ def level_deck(name, n):
   text = sub1(r'^    NZ: *\d+', '    NZ: %d' % n, text)
   text = sub1(r'^    number of steps: *\d+', '    number of steps: %d' % steps, text)
   text = sub1(r'^    record start time: *\S+', '    record start time: %.12e' % (T - 0.5 * dt), text)
-  deck = 'run_%s_n%d.yaml' % (name, n)
+  if cheb:
+    text = sub1(r'^(    linear TOL: .*)$', CHEB, text)
+    text = sub1(r'^  verbosity: *\d+', '  verbosity: 5', text)
+  deck = 'run_%s%s_n%d.yaml' % (name, '_cheb' if cheb else '', n)
   open(deck, 'w').write(text)
   return deck
 
@@ -100,35 +111,43 @@ def errors(log):
 def rate(a, b):
   return math.log(a / b) / math.log(2.0) if a > 0 and b > 0 else float('nan')
 
-for name, (bandE, bandB) in CASES.items():
-  errs = []
-  for n in LEVELS:
-    deck = level_deck(name, n)
-    log = 'run_%s_n%d.log' % (name, n)
-    rc = sh('../../mrhyde %s > %s 2>&1' % (deck, log))
-    e = errors(log)
-    errs.append((e.get('E', float('nan')), e.get('B', float('nan'))))
-    if rc != 0 or 'E' not in e or 'B' not in e:
-      print('FAIL  %s NZ %d: exit %d, error lines %s' % (name, n, rc, sorted(e)))
-      status += 1
-  rE = rate(errs[-2][0], errs[-1][0])
-  rB = rate(errs[-2][1], errs[-1][1])
-  okE = bandE[0] <= rE <= bandE[1]
-  okB = bandB[0] <= rB <= bandB[1]
-  print('%s  %-24s E rate %5.2f in [%.2f, %.2f]   B rate %5.2f in [%.2f, %.2f]   errors %s'
-        % ('pass' if okE and okB else 'FAIL', name, rE, bandE[0], bandE[1], rB, bandB[0], bandB[1],
-           ' '.join('%.4e/%.4e' % x for x in errs)))
-  if not (okE and okB):
-    status += 1
-  if name in GOLD:
-    for (eE, eB), (gE, gB), n in zip(errs, GOLD[name], LEVELS):
-      for v, g in ((eE, gE), (eB, gB)):
-        if not (abs(v - g) <= 1e-4 * abs(g)):
-          print('FAIL  %s NZ %d: error %.6e vs recorded %.6e' % (name, n, v, g))
+for cheb in (False, True):
+  for name, (bandE, bandB) in CASES.items():
+    label = name + (' cheb' if cheb else '')
+    errs = []
+    for n in LEVELS:
+      deck = level_deck(name, n, cheb)
+      log = deck[:-len('.yaml')] + '.log'
+      rc = sh('../../mrhyde %s > %s 2>&1' % (deck, log))
+      e = errors(log)
+      errs.append((e.get('E', float('nan')), e.get('B', float('nan'))))
+      if rc != 0 or 'E' not in e or 'B' not in e:
+        print('FAIL  %s NZ %d: exit %d, error lines %s' % (label, n, rc, sorted(e)))
+        status += 1
+      if cheb:
+        deg = {m.group(1): int(m.group(2)) for m in re.finditer(
+          r'\[EXPLICIT-MASS\] Chebyshev mass inverse on set (\w+): .*degree (\d+)', open(log, errors='replace').read())}
+        if deg != CHEB_DEGREES:
+          print('FAIL  %s NZ %d: degrees %s, expected %s' % (label, n, deg, CHEB_DEGREES))
           status += 1
-  else:
-    print('      %s: no recorded errors' % name)
-    status += 1
+    rE = rate(errs[-2][0], errs[-1][0])
+    rB = rate(errs[-2][1], errs[-1][1])
+    okE = bandE[0] <= rE <= bandE[1]
+    okB = bandB[0] <= rB <= bandB[1]
+    print('%s  %-24s E rate %5.2f in [%.2f, %.2f]   B rate %5.2f in [%.2f, %.2f]   errors %s'
+          % ('pass' if okE and okB else 'FAIL', label, rE, bandE[0], bandE[1], rB, bandB[0], bandB[1],
+             ' '.join('%.4e/%.4e' % x for x in errs)))
+    if not (okE and okB):
+      status += 1
+    if name in GOLD:
+      for (eE, eB), (gE, gB), n in zip(errs, GOLD[name], LEVELS):
+        for v, g in ((eE, gE), (eB, gB)):
+          if not (abs(v - g) <= 1e-4 * abs(g)):
+            print('FAIL  %s NZ %d: error %.6e vs recorded %.6e' % (label, n, v, g))
+            status += 1
+    else:
+      print('      %s: no recorded errors' % label)
+      status += 1
 
 if not status:
   # The generated decks are not gitignored; after a pass they are no longer needed.

@@ -33,6 +33,8 @@ INNER_SWEEP = re.compile(r"^\[InnerKrylov\] (forward|adjoint) sweep (\d+): (\d+)
 INNER_ROW = re.compile(r"^\s+(\S+)\s+(\d+)\s+([0-9.]+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$")
 INNER_KEYS = ("solves", "its", "max", "unconverged", "cap")   # its: mean iterations per inner solve
 INNER_HISTORY = re.compile(r"\[InnerKrylov\] (forward|adjoint) sweep (\d+), solve (\d+), split (\S+), inner solve (\d+)$")
+EXPLICIT_MASS = re.compile(r"\[EXPLICIT-MASS\] Chebyshev mass inverse on set (\S+): .*degree (\d+)")
+PCG_ITER = re.compile(r"\*{7}\s+Iter: (\d+)")
 
 ITER_TOL_FLOOR = 2
 ITER_TOL_FRAC = 0.15
@@ -120,6 +122,27 @@ def solve_iterations(lines, limit):
         m = SOLVE_ITERS.search(line)
         if m and int(m.group(2)) == limit:
             out.append(int(m.group(1)))
+    return out
+
+
+def explicit_mass(lines):
+    """{set: degree} from the [EXPLICIT-MASS] lines of the Chebyshev mass inverse."""
+    return {m.group(1): int(m.group(2)) for m in (EXPLICIT_MASS.search(l) for l in lines) if m}
+
+
+def explicit_pcg_iterations(lines, sets=("Eeqn", "Beqn")):
+    """{set: median iterations} of the explicit mass PCG (verbosity >= 10); a step's solves follow 'sets'."""
+    steps = []
+    for line in lines:
+        if TIME_STEP in line:
+            steps.append([])
+        m = PCG_ITER.search(line)
+        if m and steps:
+            steps[-1].append(int(m.group(1)))
+    out = {}
+    for i, s in enumerate(sets):
+        v = sorted(st[i] for st in steps if len(st) == len(sets))
+        out[s] = (v[(len(v) - 1) // 2] + v[len(v) // 2]) / 2.0 if v else float("nan")
     return out
 
 
