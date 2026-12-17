@@ -783,73 +783,30 @@ int SolverManager<Node>::explicitSolver(const size_t & set, const size_t & stage
     linalg->exportVectorFromOverlapped(set, current_res, current_res_over);
   }
 
-  // The mass solve keeps fixed DOFs only if res is zero there. The scatter skips rows a rank
-  // flags as fixed, but a rank that ghosts a fixed DOF without owning its boundary side does not
-  // flag it, and its contribution is summed in by the export. Zero the owned fixed rows here.
-  {
-    typedef typename Node::execution_space LA_exec;
-    auto fixed = explicitFixedDOF[set];
-    auto res_view = current_res->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
-    parallel_for("explicit solver mask res",
-                 RangePolicy<LA_exec>(0,res_view.extent(0)),
-                 MRHYDE_LAMBDA (const int k ) {
-      if (fixed(k)) {
-        res_view(k,0) = 0.0;
-      }
-    });
-  }
-
-  Teuchos::Array<typename Teuchos::ScalarTraits<ScalarT>::magnitudeType> rnorm(1);
-  current_res->norm2(rnorm);
   //KokkosTools::print(current_res);
   
   // *********************** SOLVE THE LINEAR SYSTEM **************************
   
-  if (rnorm[0]>1.0e-100) {
-    // Given m = diag(M^-1)
-    // Given timewt = b(stage)*deltat
-    // Compute du = timewt*m*res
-    // Compute u += du
-    
-    ScalarT wt = deltat*butcher_b[set](stage);
-    
-    
-    if (!assembler->lump_mass) {
-      vector_RCP current_du, current_du_over;
+  vector_RCP current_du;
+  if (store_vectors) {
+    current_du = du[set];
+  }
+  else {
+    current_du = linalg->getNewVector(set);
+  }
+
+  if (this->applyExplicitMassInverse(set, current_res, current_du, stage)) {
+
+    if (explicitMassInv[set].mode != ExplicitMassInverse::Mode::Lumped) {
+      vector_RCP current_du_over;
       if (store_vectors) {
-        current_du = du[set];
         current_du_over = du_over[set];
       }
-      else {
-        current_du = linalg->getNewVector(set);
-        if (linalg->getHaveOverlapped()) {
-          current_du_over = linalg->getNewOverlappedVector(set);
-        }
-        else {
-          current_du_over = current_du;
-        }
-      }
-
-      current_du_over->putScalar(0.0);
-      if (linalg->getHaveOverlapped()) {
-        current_du->putScalar(0.0);
-      }
-
-      current_res->scale(wt);
-      if (assembler->matrix_free) {
-        this->matrixFreePCG(set, current_res, current_du, diagMass[set],
-                            explicit_cfg.mass_tol,
-                            explicit_cfg.mass_maxit);
+      else if (linalg->getHaveOverlapped()) {
+        current_du_over = linalg->getNewOverlappedVector(set);
       }
       else {
-        if (use_custom_PCG) {
-          this->PCG(set, explicitMass[set], current_res, current_du, diagMass[set],
-                    explicit_cfg.mass_tol,
-                    explicit_cfg.mass_maxit);
-        }
-        else {
-          linalg->linearSolverL2(set, explicitMass[set], current_res, current_du);
-        }
+        current_du_over = current_du;
       }
       if (linalg->getHaveOverlapped()) {
         linalg->importVectorToOverlapped(set, current_du_over, current_du);
@@ -859,10 +816,6 @@ int SolverManager<Node>::explicitSolver(const size_t & set, const size_t & stage
       
     }
     else {
-      typedef typename Node::execution_space LA_exec;
-      
-      // can probably avoid du in this case
-      // sol += sol + wt*res/dm
       vector_RCP current_sol;
       if (linalg->getHaveOverlapped()) {
         current_sol = linalg->getNewVector(set);
@@ -872,16 +825,7 @@ int SolverManager<Node>::explicitSolver(const size_t & set, const size_t & stage
         current_sol = sol_stage[stage];
       }
 
-      //auto du_view = current_du->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
-      auto sol_view = current_sol->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
-      auto res_view = current_res->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
-      auto dm_view = diagMass[set]->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
-      
-      parallel_for("explicit solver apply invdiag",
-                   RangePolicy<LA_exec>(0,sol_view.extent(0)),
-                   MRHYDE_LAMBDA (const int k ) {
-        sol_view(k,0) += wt*res_view(k,0)/dm_view(k,0);
-      });
+      current_sol->update(1.0, *(current_du), 1.0);
 
       if (linalg->getHaveOverlapped()) {
         linalg->importVectorToOverlapped(set, sol_stage[stage], current_sol);

@@ -69,6 +69,18 @@ struct ExplicitSplitConfig {
   vector<bool> control_block;     // current x/y/z = curl(p)[x/y/z] on the block
 };
 
+// Mass inverse of one physics set in the explicit update (SolverManager::applyExplicitMassInverse), fixed at setup.
+struct ExplicitMassInverse {
+  enum class Mode { Lumped, MatrixFreePCG, PCG, L2 };   // L2: LinearAlgebraInterface::linearSolverL2
+  Mode mode = Mode::Lumped;
+  bool direct = false;            // the L2 solver is direct
+  ScalarT tol = 0.0;              // tolerance and iteration limit of the iterative modes
+  int maxit = 0;
+  bool exactlyLinear() const {
+    return mode == Mode::Lumped || (mode == Mode::L2 && direct) || tol <= 1.0e-12;
+  }
+};
+
 // Revolve schedule and checkpoints of one checkpointed explicitSplitAdjoint call, set up and freed by that call.
 template<class Node>
 struct ExplicitRecomputeState {
@@ -395,13 +407,15 @@ public:
   void checkExplicitSourceGate(const ScalarT & t, vector_RCP & zero_E_gate, vector_RCP & zero_B_over);
 
   /**
-   * @brief x = deltat*b(0)*P M_set^{-1} P rhs, with the same mass operator as explicitSolver;
+   * @brief x = deltat*b(stage)*P M_set^{-1} P rhs, with the mass inverse explicitMassInv[set];
    *        P zeroes the fixed (Dirichlet) DOFs.
    * @param[in] set Physics set index
    * @param[in,out] rhs Right-hand side (owned map; overwritten)
    * @param[out] x Result (owned map)
+   * @param[in] stage Stage of the weight b(stage)
+   * @return false, with x = 0, if P rhs is zero
    */
-  void applyExplicitMassInverse(const size_t & set, vector_RCP & rhs, vector_RCP & x);
+  bool applyExplicitMassInverse(const size_t & set, vector_RCP & rhs, vector_RCP & x, const size_t & stage = 0);
 
   /**
    * @brief Zero the owned fixed (Dirichlet) DOFs of a set (flags from setupExplicitMassConstraints).
@@ -620,6 +634,7 @@ public:
   vector<matrix_RCP> explicitMass;                     // Explicit mass matrices
   vector<Kokkos::View<bool*,LA_device> > explicitFixedDOF; // Fixed DOF flags on the owned map per set
   vector<GO> explicitNumFixedDOF;                          // Global number of fixed DOFs per set
+  vector<ExplicitMassInverse> explicitMassInv;             // Mass inverse per set, set by setupExplicitSplit
   
   Teuchos::RCP<LA_MultiVector> diagParamMass; // Diagonal mass for parameters
   matrix_RCP paramMass;                      // Parameter mass matrix

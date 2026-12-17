@@ -47,12 +47,14 @@ Each must pass, at round-off:
   forward E step lines                     |dE| > 0, also at zero control (the source is on)
   [EXPLICIT-SRC-GATE]                      printed once: with src_gate = 0 the residual at
                                            zero state and control vanished at every step
-Five guard decks are fwe_pec with one input the explicit adjoint cannot handle; each must
+Six guard decks are fwe_pec with one input the explicit adjoint cannot handle; each must
 exit nonzero within 300 s and print its message:
   guard_srcgate    the source not multiplied by src_gate
   guard_objective  an integrated-response objective
   guard_scalar     an active scalar parameter
   guard_masstol    consistent-mass solves at 'linear TOL: 1.0e-7'
+  guard_belosmass  consistent-mass solves with Belos ('matrix free: false',
+                   'use custom PCG: false')
   guard_rows       a regularizer Riesz map whose blocks leave out the control block
                    eblock-0_0_5
 The objective is quadratic in the control, so the secant identity checks hessVec
@@ -163,6 +165,7 @@ GUARDS = [
                       "but 'Ex response' has type 'integrated response'"),
   ('guard_scalar', 'no active scalar parameters (the sweep gives them no gradient), found 1'),
   ('guard_masstol', "'Solver: linear TOL' <= 1e-12 for the consistent-mass solves, got 1e-07"),
+  ('guard_belosmass', "'Solver: use custom PCG: true', 'Solver: matrix free: true' or 'Solver: lump mass: true'"),
   ('guard_rows', "the explicit split adjoint's gradient is nonzero on these other blocks; list them in "
                  "'Postprocess: Objective functions: RegObj: blocks'"),
 ]

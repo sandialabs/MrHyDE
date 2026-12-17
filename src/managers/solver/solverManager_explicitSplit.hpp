@@ -5,40 +5,42 @@
 ************************************************************************/
 
 // ========================================================================================
-// x = deltat*b(0)*P M_set^{-1} P rhs, using the same mass operator and fixed DOFs as explicitSolver
+// x = deltat*b(stage)*P M_set^{-1} P rhs with the set's mass inverse, for explicitSolver and the explicit split adjoint
 // ========================================================================================
 
 template<class Node>
-void SolverManager<Node>::applyExplicitMassInverse(const size_t & set, vector_RCP & rhs, vector_RCP & x) {
+bool SolverManager<Node>::applyExplicitMassInverse(const size_t & set, vector_RCP & rhs, vector_RCP & x,
+                                                   const size_t & stage) {
 
   // The (matrix-free) mass operators use the current physics set of the assembler
   assembler->updatePhysicsSet(set);
 
-  ScalarT wt = deltat*butcher_b[set](0);
+  ScalarT wt = deltat*butcher_b[set](stage);
   x->putScalar(0.0);
 
-  // explicitSolver zeroes the residual on fixed DOFs before its mass solve, so the update is
-  // dt P M^{-1} P r with P the projection onto the free DOFs; apply the same P here
+  // The mass solve keeps fixed DOFs only if rhs is zero there, but a rank that ghosts a fixed DOF without
+  // owning its boundary side does not flag it, and the export sums its value in: P zeroes the owned fixed rows
   this->zeroExplicitFixedDOFs(set, rhs);
 
   Teuchos::Array<typename Teuchos::ScalarTraits<ScalarT>::magnitudeType> rnorm(1);
   rhs->norm2(rnorm);
   if (rnorm[0] <= 1.0e-100) {
-    return;
+    return false;
   }
 
-  if (!assembler->lump_mass) {
+  const ExplicitMassInverse & minv = explicitMassInv[set];
+  if (minv.mode != ExplicitMassInverse::Mode::Lumped) {
     rhs->scale(wt);
-    if (assembler->matrix_free) {
+    if (minv.mode == ExplicitMassInverse::Mode::MatrixFreePCG) {
       this->matrixFreePCG(set, rhs, x, diagMass[set],
-                          explicit_cfg.mass_tol,
-                          explicit_cfg.mass_maxit);
+                          minv.tol,
+                          minv.maxit);
     }
     else {
-      if (use_custom_PCG) {
+      if (minv.mode == ExplicitMassInverse::Mode::PCG) {
         this->PCG(set, explicitMass[set], rhs, x, diagMass[set],
-                  explicit_cfg.mass_tol,
-                  explicit_cfg.mass_maxit);
+                  minv.tol,
+                  minv.maxit);
       }
       else {
         linalg->linearSolverL2(set, explicitMass[set], rhs, x);
@@ -50,12 +52,13 @@ void SolverManager<Node>::applyExplicitMassInverse(const size_t & set, vector_RC
     auto x_view = x->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
     auto rhs_view = rhs->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
     auto dm_view = diagMass[set]->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
-    parallel_for("explicit adjoint apply invdiag",
+    parallel_for("explicit apply invdiag",
                  RangePolicy<LA_exec>(0,x_view.extent(0)),
                  MRHYDE_LAMBDA (const int k ) {
       x_view(k,0) = wt*rhs_view(k,0)/dm_view(k,0);
     });
   }
+  return true;
 }
 
 // ========================================================================================

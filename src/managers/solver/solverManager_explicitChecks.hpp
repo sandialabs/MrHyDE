@@ -48,7 +48,7 @@ void SolverManager<Node>::checkExplicitAdjointOperators(const size_t numFwdSteps
   };
 
   // Random states are zero on fixed DOFs, like the forward states (rows of fixed DOFs are not
-  // assembled consistently, see explicitSolver)
+  // assembled consistently, see applyExplicitMassInverse)
   auto randOver = [&](const size_t & set, vector_RCP & owned, vector_RCP & over) {
     owned->randomize();
     this->zeroExplicitFixedDOFs(set, owned);

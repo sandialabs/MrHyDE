@@ -1274,6 +1274,18 @@ void SolverManager<Node>::setupExplicitSplit() {
   explicit_cfg = ExplicitSplitConfig();
   explicit_cfg.mass_tol = linalg->linearTOL;
   explicit_cfg.mass_maxit = linalg->maxLinearIters;
+  explicitMassInv.clear();
+  for (size_t set=0; set<setnames.size(); ++set) {
+    ExplicitMassInverse minv;
+    if (!assembler->lump_mass) {
+      minv.mode = assembler->matrix_free ? ExplicitMassInverse::Mode::MatrixFreePCG :
+                  use_custom_PCG ? ExplicitMassInverse::Mode::PCG : ExplicitMassInverse::Mode::L2;
+    }
+    minv.direct = linalg->context_L2[set]->use_direct;
+    minv.tol = explicit_cfg.mass_tol;
+    minv.maxit = explicit_cfg.mass_maxit;
+    explicitMassInv.push_back(minv);
+  }
   const Teuchos::ParameterList & solver_list = settings->sublist("Solver");
   explicit_cfg.operator_check = solver_list.isParameter("explicit adjoint operator check") &&
                                 solver_list.get<bool>("explicit adjoint operator check");
@@ -1353,15 +1365,20 @@ void SolverManager<Node>::setupExplicitSplit() {
     }
 
     // The sweep needs dt M^{-1} as one fixed linear map; an iterative mass solve gives that only to its tolerance
-    bool iterative_mass = false;
-    for (size_t set=0; set<setnames.size(); ++set) {
-      iterative_mass = iterative_mass || assembler->matrix_free || use_custom_PCG || !linalg->context_L2[set]->use_direct;
+    bool exact_mass = true, l2_mass = false;
+    for (const ExplicitMassInverse & minv : explicitMassInv) {
+      exact_mass = exact_mass && minv.exactlyLinear();
+      l2_mass = l2_mass || minv.mode == ExplicitMassInverse::Mode::L2;
     }
-    if (!assembler->lump_mass && iterative_mass && explicit_cfg.mass_tol > 1.0e-12) {
+    if (!exact_mass) {
       std::ostringstream tol;
       tol << explicit_cfg.mass_tol;
       fail += "\n  'Solver: linear TOL' <= 1e-12 for the consistent-mass solves, got " + tol.str() +
               " (or 'Solver: lump mass: true')";
+    }
+    if (l2_mass) {
+      fail += "\n  'Solver: use custom PCG: true', 'Solver: matrix free: true' or 'Solver: lump mass: true' (the default mass solve shares "
+              "its linear solver with the L2 projection of the initial state)";
     }
 
     if (!keys.empty()) {
