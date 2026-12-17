@@ -35,6 +35,8 @@ TRAJ_CHOICE = re.compile(r"\*\*\*\* Trajectory checkpointing choice: ([\w-]+), s
                          r"all ranks (\d+) owned and (\d+) overlapped, RAM headroom (-?\d+) bytes, budget bound by (.+)$")
 TRAJ_CHOICE_KEYS = ("mode", "steps", "checkpoints", "disk_slots", "predicted", "reason", "kind",
                     "state_bytes", "storage", "overlapped_bytes", "owned_total", "overlapped_total", "headroom", "bound")
+ROL_BANNERS = ("Gradient check", "Hessian-vector check", "Truncated CG Trust-Region Solver")
+ROL_END = "Optimization Terminated"
 ROL_ROW = re.compile(r"^\s*(\d+)\s+(%s)\s+(%s)" % (FLOAT, FLOAT))
 STEP_RTOL = 1.0e-6   # ROL prints seven significant digits
 # "[InnerKrylov] forward sweep 1, solve 17: outer 2 | B 2 solves, 19.50 its/solve, max 20 | ..."
@@ -241,6 +243,62 @@ def trajectory_sweeps(lines):
         summary = trajectory_summaries([line])
         if summary:
             out.append((last.get(summary[0]["kind"]), summary[0]))
+    return out
+
+
+def rol_initial_value(lines):
+    """Objective in ROL's iteration-0 status row (the one with '---' columns), or None."""
+    for line in lines:
+        parts = line.split()
+        if parts[:1] == ["0"] and "---" in parts and len(parts) > 1:
+            return float(parts[1])
+    return None
+
+
+def gradient_check_fd_column(lines):
+    """FD-approx column of ROL's gradient-check table, as printed strings."""
+    start = next((i for i, l in enumerate(lines) if l.strip() == "Gradient check"), None)
+    if start is None:
+        return []
+    out = []
+    for line in lines[start + 1:]:
+        if line.startswith("[GRAD-CHECK]"):
+            return out
+        parts = line.split()
+        if len(parts) == 4 and parts[0][0].isdigit():
+            out.append(parts[2])
+    return []
+
+
+def rol_block(lines):
+    """Non-blank lines from MrHyDE's first ROL banner through ROL's termination line."""
+    start = next((i for i, l in enumerate(lines) if l.strip() in ROL_BANNERS), None)
+    if start is None:
+        return []
+    out = []
+    for line in lines[max(start - 1, 0):]:
+        if line.strip():
+            out.append(line.rstrip())
+        if line.startswith(ROL_END):
+            break
+    return out
+
+
+def rol_without_sections(block, titles):
+    """A rol_block without the '='-bannered check sections whose titles are given."""
+    out, skip, i = [], False, 0
+    while i < len(block):
+        if block[i].startswith("====") and i + 2 < len(block) and block[i + 2].startswith("===="):
+            skip = block[i + 1].strip() in titles
+            if not skip:
+                out.extend(block[i:i + 3])
+            i += 3
+            continue
+        if block[i].strip() == ROL_BANNERS[-1]:
+            skip = False
+        if not skip:
+            out.append(block[i])
+        i += 1
     return out
 
 
