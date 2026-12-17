@@ -1287,6 +1287,21 @@ void SolverManager<Node>::setupExplicitSplit() {
     minv.timer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::SolverManager::applyExplicitMassInverse() - " + setnames[set]);
     explicitMassInv.push_back(minv);
   }
+  if (assembler->lump_mass && dimension == 3) {
+    for (size_t block=0; block<blocknames.size(); ++block) {
+      topo_RCP topo = mesh->getCellTopology(blocknames[block]);
+      bool edge = false;
+      for (size_t set=0; set<physics->types.size(); ++set) {
+        for (const string & type : physics->types[set][block]) {
+          edge = edge || type.substr(0,5) == "HCURL";
+        }
+      }
+      TEUCHOS_TEST_FOR_EXCEPTION(edge && topo->getBaseKey() != shards::Hexahedron<8>::key, std::runtime_error,
+                                 "Error: 'Solver: lump mass: true' with 'fully explicit: true' needs hexahedral elements in 3D "
+                                 "(the row-sum lumped edge mass is not consistent on other cells), but block " + blocknames[block] +
+                                 " has " + topo->getName() + " elements; use 'use custom PCG: true' or 'matrix free: true' instead.");
+    }
+  }
   const Teuchos::ParameterList & solver_list = settings->sublist("Solver");
   explicit_cfg.operator_check = solver_list.isParameter("explicit adjoint operator check") &&
                                 solver_list.get<bool>("explicit adjoint operator check");
@@ -1299,10 +1314,9 @@ void SolverManager<Node>::setupExplicitSplit() {
     TEUCHOS_TEST_FOR_EXCEPTION(assembler->lump_mass, std::runtime_error,
                                "Error: 'Solver: mass inverse: Chebyshev' needs 'Solver: lump mass: false'");
     // The same predicate as the mass apply: the sparse database exists only with both flags
-    bool sparse_db = false;
-    for (size_t block=0; block<assembler->groupData.size(); ++block) {
-      sparse_db = sparse_db || (assembler->groupData[block]->use_mass_database && assembler->groupData[block]->use_sparse_mass);
-    }
+    const bool sparse_db = settings->sublist("Solver").get<bool>("use basis database",false) &&
+                           settings->sublist("Solver").get<bool>("use mass database",false) &&
+                           settings->sublist("Solver").get<bool>("sparse mass format",false);
     TEUCHOS_TEST_FOR_EXCEPTION(sparse_db && !assembler->matrix_free, std::runtime_error,
                                "Error: 'Solver: mass inverse: Chebyshev' with 'Solver: matrix free: false' needs "
                                "'Solver: sparse mass format: false' or 'Solver: use mass database: false' "

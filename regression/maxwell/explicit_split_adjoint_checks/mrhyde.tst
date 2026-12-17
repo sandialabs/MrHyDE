@@ -53,7 +53,7 @@ Each must pass, at round-off:
                                            zero state and control vanished at every step
   [EXPLICIT-MASS] degree per set as listed in DEGREES, and every
   [EXPLICIT-MASS-CHECK] residual at most its printed bound (Chebyshev decks)
-Nine guard decks are fwe_pec with one input the explicit adjoint cannot handle; each must
+Eleven guard decks are fwe_pec with one input the explicit adjoint cannot handle; each must
 exit nonzero within 300 s and print its message:
   guard_srcgate    the source not multiplied by src_gate
   guard_objective  an integrated-response objective
@@ -67,6 +67,9 @@ exit nonzero within 300 s and print its message:
   guard_chebsparse the Chebyshev mass inverse with an assembled mass and the sparse
                    mass database
   guard_chebname   'mass inverse: chebyshev' in lower case
+  guard_tetsparse  the sparsifying mass quadrature on tetrahedra
+  guard_tetlump    'lump mass: true' on tetrahedra, with the sparsifying mass quadrature
+                   off
 The objective is quadratic in the control, so the secant identity checks hessVec
 exactly; the finite-difference Hessian-vector table and the Hessian symmetry check are
 left to the longer version of this test in
@@ -203,6 +206,12 @@ GUARDS = [
   ('guard_chebsparse', "'Solver: mass inverse: Chebyshev' with 'Solver: matrix free: false' needs "
                        "'Solver: sparse mass format: false' or 'Solver: use mass database: false'"),
   ('guard_chebname', "'Solver: mass inverse' must be 'solve' or 'Chebyshev', got 'chebyshev'"),
+  ('guard_tetsparse', "'Solver: use sparsifying mass quadrature: true' needs hexahedral elements in 3D "
+                      "(it integrates the mass with a tensor Gauss-Lobatto rule), but block eblock-0_0_0 has "
+                      "Tetrahedron_4 elements; set it to false."),
+  ('guard_tetlump', "'Solver: lump mass: true' with 'fully explicit: true' needs hexahedral elements in 3D "
+                    "(the row-sum lumped edge mass is not consistent on other cells), but block eblock-0_0_0 has "
+                    "Tetrahedron_4 elements; use 'use custom PCG: true' or 'matrix free: true' instead."),
 ]
 for name, msg in GUARDS:
   log = 'mrhyde_%s.log' % name
