@@ -812,7 +812,7 @@ public:
   int numNodesPerElem; ///< Number of nodes per element.
   int numCells; ///< Number of domain cells.
   size_t numBlocks; ///< Number of mesh blocks.
-  int time_index; ///< Current time index.
+  int time_index = 0; ///< Current time index.
   
   bool have_sensor_data, save_sensor_data, write_dakota_output, isTD, store_sensor_solution; ///< Sensor and time-dependent flags.
   

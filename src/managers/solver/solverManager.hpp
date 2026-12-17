@@ -603,6 +603,19 @@ public:
   bool forward_step_cut = false; // True if the last forward sweep cut its time step
   vector<vector_RCP> forward_start_state; // [set] copy of the state the last forward sweep started from (checkpointed explicit adjoint)
   
+  // Sets is_adjoint = adjoint and the matching sweep kind for its lifetime. On exit, also on throw, restores those and the
+  // current_time, deltat, time indices, dynamic parameter index, incremental flags and averaged loss set it found.
+  struct SweepScope {
+    SweepScope(SolverManager<Node> & sm, const bool adjoint = false);
+    ~SweepScope();
+    SweepScope(const SweepScope &) = delete;
+    SweepScope & operator=(const SweepScope &) = delete;
+    SolverManager<Node> & sm_;
+    const bool adjoint_, is_adjoint_, is_incremental_, is_incremental_adjoint_;
+    const ScalarT current_time_, deltat_;
+    const int time_index_, time_step_, dynamic_index_, averaged_loss_set_;
+  };
+
   vector<bool> scalarDirichletData;   // True if scalar Dirichlet values exist
   vector<bool> staticDirichletData;   // True if static Dirichlet data provided
   vector<bool> scalarInitialData;     // True if scalar initial conditions exist

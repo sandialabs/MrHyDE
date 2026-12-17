@@ -396,15 +396,13 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
     }
     if (incremental) {
       // The tangent sweep starts from zero (incrementalForwardModel), then gets the same start treatment
-      bool adj = is_adjoint;
-      is_adjoint = false;
+      SweepScope forward(*this);
       current_time = initial_time;
       for (size_t set=0; set<setnames.size(); ++set) {
         rc.carried.push_back(linalg->getNewOverlappedVector(set));
         rc.carried[set]->putScalar(0.0);
       }
       this->setForwardStartState(rc.carried);
-      is_adjoint = adj;
     }
     else {
       TEUCHOS_TEST_FOR_EXCEPTION(forward_start_state.size() != setnames.size(), std::runtime_error,
@@ -544,8 +542,6 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
 
 template<class Node>
 void SolverManager<Node>::explicitRecomputeStep(vector<vector_RCP> & u, const int j, const ScalarT t_prev, const ScalarT dt) {
-  bool adj = is_adjoint;
-  is_adjoint = false;
   current_time = t_prev;
   deltat = dt;
   params->updateDynamicParams(j-1);
@@ -554,7 +550,6 @@ void SolverManager<Node>::explicitRecomputeStep(vector<vector_RCP> & u, const in
   for (size_t set=0; set<u.size(); ++set) {
     status += this->takeForwardStep(set, u, explicit_recompute.step_prev[set], j-1);
   }
-  is_adjoint = adj;
   TEUCHOS_TEST_FOR_EXCEPTION(status != 0, std::runtime_error,
                              "Error: a forward step failed while the explicit adjoint recomputed it from a checkpoint.");
   ++num_forward_solves;
@@ -577,6 +572,7 @@ void SolverManager<Node>::explicitForwardState(const size_t n, vector<vector_RCP
     return;
   }
   ExplicitRecomputeState<Node> & rc = explicit_recompute;
+  SweepScope forward(*this);
   while (true) {
     const int prev_position = rc.schedule->getRangeStart();
     RevolveAction action = rc.schedule->next();

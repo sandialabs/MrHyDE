@@ -259,3 +259,41 @@ void SolverManager<Node>::checkpointedAdjointModel(MrHyDE_OptVector & gradient, 
   debugger->print("**** Finished SolverManager::checkpointedAdjointModel");
 
 }
+
+// ========================================================================================
+/* forward or adjoint sweep state for one scope (see the declaration) */
+// ========================================================================================
+
+template<class Node>
+SolverManager<Node>::SweepScope::SweepScope(SolverManager<Node> & sm, const bool adjoint)
+  : sm_(sm), adjoint_(adjoint), is_adjoint_(sm.is_adjoint),
+    is_incremental_(sm.postproc->is_incremental), is_incremental_adjoint_(sm.postproc->is_incremental_adjoint),
+    current_time_(sm.current_time), deltat_(sm.deltat), time_index_(sm.postproc->time_index),
+    time_step_(sm.assembler->wkset.size() > 0 ? sm.assembler->wkset[0]->time_step : 0),
+    dynamic_index_(sm.params->dynamic_timeindex), averaged_loss_set_(sm.assembler->averaged_loss_set) {
+  sm_.is_adjoint = adjoint_;
+  // A cached state Jacobian belongs to the sweep kind it was assembled for (the kind follows is_adjoint)
+  if (adjoint_ != is_adjoint_) {
+    sm_.linalg->resetJacobian();
+    sm_.linalg->resetPrevJacobian();
+  }
+  sm_.linalg->setSweepKind(adjoint_);
+}
+
+template<class Node>
+SolverManager<Node>::SweepScope::~SweepScope() {
+  if (adjoint_ != is_adjoint_) {
+    sm_.linalg->resetJacobian();
+    sm_.linalg->resetPrevJacobian();
+  }
+  sm_.linalg->setSweepKind(is_adjoint_);
+  sm_.is_adjoint = is_adjoint_;
+  sm_.current_time = current_time_;
+  sm_.deltat = deltat_;
+  sm_.postproc->setTimeIndex(time_index_);
+  sm_.assembler->updateTimeStep(time_step_);
+  sm_.params->updateDynamicParams(dynamic_index_);
+  sm_.postproc->is_incremental = is_incremental_;
+  sm_.postproc->is_incremental_adjoint = is_incremental_adjoint_;
+  sm_.assembler->averaged_loss_set = averaged_loss_set_;
+}

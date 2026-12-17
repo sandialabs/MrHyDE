@@ -175,10 +175,11 @@ void SolverManager<Node>::checkExplicitAdjointOperators(const size_t numFwdSteps
   ScalarT halfErr = 0.0, halfNorm = 0.0, initErrE = 0.0;
   bool checkHalf = explicit_split_second_order && !use_restart;
   if (checkHalf) {
-    bool adj = is_adjoint;
-    is_adjoint = false;
-    vector<vector_RCP> init = this->setInitial();
-    is_adjoint = adj;
+    vector<vector_RCP> init;
+    {
+      SweepScope forward(*this);
+      init = this->setInitial();
+    }
     if (usestrongDBCs) {
       for (size_t set=0; set<2; ++set) {
         assembler->updatePhysicsSet(set);
