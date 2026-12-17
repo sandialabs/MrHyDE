@@ -515,6 +515,8 @@ SolverManager<Node>::auxToPrimaryGids(const size_t & set,
   const int field_num = aux->getFieldNum(field);
   std::unordered_map<GO,GO> aux2prim;
   GO conflictGid = -1;
+  // Fully explicit and matrix free on more than one rank, getGIDs reads a dropped view; the overlapped map holds the same GIDs by LID
+  const bool from_map = fully_explicit && assembler->matrix_free && linalg->getHaveOverlapped();
   for (size_t b = 0; b < mesh->block_names.size(); ++b) {
     const std::string & block_name = mesh->block_names[b];
     TEUCHOS_TEST_FOR_EXCEPTION(var >= disc->offsets[set][b].size(), std::runtime_error,
@@ -529,10 +531,11 @@ SolverManager<Node>::auxToPrimaryGids(const size_t & set,
       const LO local_elem_id = disc->my_elements[b](e);
       std::vector<GO> aux_gids;
       aux->getElementGIDs(local_elem_id, aux_gids, block_name);
-      const std::vector<GO> prim_gids = disc->getGIDs(set, b, local_elem_id);
+      const std::vector<GO> prim_gids = from_map ? std::vector<GO>() : disc->getGIDs(set, b, local_elem_id);
       for (size_t j = 0; j < aux_off.size(); ++j) {
         const GO aux_gid = aux_gids[aux_off[j]];
-        const GO prim_gid = prim_gids[prim_off[j]];
+        const GO prim_gid = from_map ? linalg->overlapped_map[set]->getGlobalElement(disc->dof_lids[set](local_elem_id, prim_off[j]))
+                                     : prim_gids[prim_off[j]];
         auto ins = aux2prim.emplace(aux_gid, prim_gid);
         if (!ins.second && ins.first->second != prim_gid && conflictGid < 0) conflictGid = aux_gid;
       }
@@ -735,6 +738,58 @@ void SolverManager<Node>::buildAuxiliaryCurl(const size_t & set,
   cols.outCol = outCol;
   cntxt->block.curl = block_prec::detail::filterCopyCrs<Node>(
     *C_aux, pivot_map, col_map, target_map, pivot_map, rows, cols);
+}
+
+// ========================================================================================
+// Discrete curl C_h of 'exact B update', Panzer's interpolation of curl E into the B basis. Its column
+// map is the map of the overlapped E, so C_h E needs no communication (applyExplicitCurl).
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::buildExplicitCurl() {
+  Teuchos::TimeMonitor localtimer(*explicitcurlbuildtimer);
+  const std::string names[2] = {"E", "B"};
+  Teuchos::RCP<panzer::ConnManager> conn = mesh->getSTKConnManager();
+  Teuchos::RCP<panzer::DOFManager> aux[2];
+  std::unordered_map<GO,GO> aux2prim[2];
+  for (size_t set = 0; set < 2; ++set) {
+    std::vector<basis_RCP> blockBases;
+    for (size_t b = 0; b < mesh->block_names.size(); ++b) {
+      blockBases.push_back(disc->basis_pointers[b][useBasis[set][b][0]]);
+    }
+    aux[set] = this->buildAuxDofManager(conn, names[set], blockBases, true);
+    aux2prim[set] = this->auxToPrimaryGids(set, aux[set], names[set], 0, "Exact B update");
+  }
+  const auto C_aux = block_prec::thyraToTpetraCrs<Node>(
+    panzer::buildInterpolation(conn, aux[0], aux[1], names[0], names[1],
+                               Intrepid2::OPERATOR_CURL, 1000, false, true, false));
+
+  block_prec::detail::RowsFromTable<Node> rows;
+  rows.srcRow = this->primaryRowTable(linalg->owned_map[1], C_aux->getRowMap(), aux2prim[1], "Exact B update");
+
+  const Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > col_map =
+    linalg->getHaveOverlapped() ? linalg->overlapped_map[0] : linalg->owned_map[0];
+  const Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > aux_cols = C_aux->getColMap();
+  const LO n_cols = static_cast<LO>(aux_cols->getLocalNumElements());
+  Kokkos::View<LO*, LA_device> outCol("explicit_curl_col", n_cols);
+  auto outColHost = Kokkos::create_mirror_view(outCol);
+  GO noColGid = -1;
+  for (LO c = 0; c < n_cols; ++c) {
+    auto it = aux2prim[0].find(aux_cols->getGlobalElement(c));
+    // getLocalElement gives -1 for a GID that is not on the map
+    outColHost(c) = (it == aux2prim[0].end()) ? LO(-1) : col_map->getLocalElement(it->second);
+    if (outColHost(c) < 0 && noColGid < 0) noColGid = aux_cols->getGlobalElement(c);
+  }
+  Kokkos::deep_copy(outCol, outColHost);
+  GO worst = -1;
+  Teuchos::reduceAll<int, GO>(*Comm, Teuchos::REDUCE_MAX, 1, &noColGid, &worst);
+  TEUCHOS_TEST_FOR_EXCEPTION(worst >= 0, std::runtime_error,
+    "Exact B update: auxiliary column GID " << worst << " has no E DOF on the overlapped E map.");
+
+  block_prec::detail::ColumnsFromTable<Node> cols;
+  cols.outCol = outCol;
+  explicitCurl = block_prec::detail::filterCopyCrs<Node>(
+    *C_aux, linalg->owned_map[1], col_map, linalg->owned_map[0], linalg->owned_map[1], rows, cols);
 }
 
 // ========================================================================================
@@ -1305,6 +1360,52 @@ void SolverManager<Node>::setupExplicitSplit() {
   const Teuchos::ParameterList & solver_list = settings->sublist("Solver");
   explicit_cfg.operator_check = solver_list.isParameter("explicit adjoint operator check") &&
                                 solver_list.get<bool>("explicit adjoint operator check");
+  explicit_cfg.curl_update = solver_list.isParameter("exact B update") && solver_list.get<bool>("exact B update");
+  if (explicit_cfg.curl_update) {
+    string fail;
+    if (dimension != 3) {
+      fail += "\n  a 3D mesh (a 2D B has no Piola map, so curl E lies in its space only on affine cells)";
+    }
+    if (setnames.size() != 2) {
+      fail += "\n  exactly two physics sets (E, B)";
+    }
+    else {
+      for (size_t block=0; block<blocknames.size(); ++block) {
+        if (!(varlist[0][block].size() == 1 && varlist[0][block][0] == "E" &&
+              varlist[1][block].size() == 1 && varlist[1][block][0] == "B")) {
+          fail += "\n  set 0 = {E} and set 1 = {B} on block " + blocknames[block];
+        }
+        const auto & mods = physics->modules[1][block];
+        if (!(mods.size() == 1 && mods[0]->label == "maxwell" &&
+              !physics->physics_settings[1][block].get<bool>("use leap frog", false))) {
+          fail += "\n  the module maxwell alone in physics set " + setnames[1] + ", without 'use leap frog', on block " +
+                  blocknames[block];
+        }
+      }
+      if (numstages[1] != 1 || maxnumstages[1] != 1 || BDForder[1] != 1 || std::abs(butcher_A[1](0,0)) > 1.0e-14) {
+        fail += "\n  a single explicit stage with 'transient BDF order: 1' in physics set " + setnames[1];
+      }
+      if (explicitNumFixedDOF[1] > 0) {
+        fail += "\n  no Dirichlet condition in physics set " + setnames[1];
+      }
+      if (averaged_loss && averaged_loss_set == 1) {
+        fail += "\n  no averaged loss in physics set " + setnames[1] + " (the exact update has no B mass to add it to)";
+      }
+    }
+    if (assembler->lump_mass) {
+      fail += "\n  'Solver: lump mass: false' (the exact update replaces the consistent-mass solve of B)";
+    }
+    if (!multiscale_manager.is_null() && multiscale_manager->subgridModels.size() > 0) {
+      fail += "\n  no subgrid models";
+    }
+    if (!mesh->use_stk_mesh || settings->get<bool>("enable memory purge", false)) {
+      fail += "\n  an STK mesh and 'enable memory purge: false' (C_h is built from the mesh connectivity)";
+    }
+    TEUCHOS_TEST_FOR_EXCEPTION(!fail.empty(), std::runtime_error,
+      "Error: 'Solver: exact B update: true' replaces the B residual and mass solve by B <- B - dt C_h E, "
+      "with C_h the discrete curl, which requires:" + fail);
+    this->buildExplicitCurl();
+  }
   // 'Solver: mass inverse: Chebyshev': a fixed polynomial in D^-1 M replaces the mass solve (chebyshevMassInverse)
   string inverse = solver_list.isParameter("mass inverse") ? solver_list.get<string>("mass inverse") : "solve";
   TEUCHOS_TEST_FOR_EXCEPTION(inverse != "solve" && inverse != "Chebyshev", std::runtime_error,
@@ -1343,6 +1444,9 @@ void SolverManager<Node>::setupExplicitSplit() {
     }
     Teuchos::reduceAll(*Comm, Teuchos::REDUCE_SUM, (int)count.size(), count.data(), gcount.data());
     for (size_t set=0; set<nsets; ++set) {
+      if (explicit_cfg.curl_update && set == 1) {
+        continue;   // B is updated with C_h, not with its mass inverse
+      }
       ExplicitMassInverse & minv = explicitMassInv[set];
       minv.mode = ExplicitMassInverse::Mode::Chebyshev;
       minv.lo = -global[3*set];
@@ -1461,7 +1565,11 @@ void SolverManager<Node>::setupExplicitSplit() {
 
     // The sweep needs dt M^{-1} as one fixed linear map; an iterative mass solve gives that only to its tolerance
     bool exact_mass = true, l2_mass = false;
-    for (const ExplicitMassInverse & minv : explicitMassInv) {
+    for (size_t set=0; set<explicitMassInv.size(); ++set) {
+      if (explicit_cfg.curl_update && set == 1) {
+        continue;   // B is updated with C_h, not with its mass inverse
+      }
+      const ExplicitMassInverse & minv = explicitMassInv[set];
       exact_mass = exact_mass && minv.exactlyLinear();
       l2_mass = l2_mass || minv.mode == ExplicitMassInverse::Mode::L2;
     }

@@ -769,18 +769,23 @@ int SolverManager<Node>::explicitSolver(const size_t & set, const size_t & stage
     }
   }
 
+  // 'exact B update': du = -dt b C_h E^{n+1} replaces B's residual and mass solve
+  const bool curl = explicit_cfg.curl_update && set == 1;
+
   // *********************** COMPUTE THE RESIDUAL **************************
-    
-  current_res_over->putScalar(0.0);
-  matrix_RCP J_over;
-  
-  auto paramvec = params->getDiscretizedParamsOver();
-  auto paramdot = params->getDiscretizedParamsDotOver();
-  assembler->assembleRes(set, stage, sol, sol_stage, sol_prev, phi, phi_stage, phi_prev,
-                         paramvec, paramdot, current_res_over, J_over, isTransient, current_time, deltat);
-  
-  if (linalg->getHaveOverlapped()) {
-    linalg->exportVectorFromOverlapped(set, current_res, current_res_over);
+
+  if (!curl) {
+    current_res_over->putScalar(0.0);
+    matrix_RCP J_over;
+
+    auto paramvec = params->getDiscretizedParamsOver();
+    auto paramdot = params->getDiscretizedParamsDotOver();
+    assembler->assembleRes(set, stage, sol, sol_stage, sol_prev, phi, phi_stage, phi_prev,
+                           paramvec, paramdot, current_res_over, J_over, isTransient, current_time, deltat);
+
+    if (linalg->getHaveOverlapped()) {
+      linalg->exportVectorFromOverlapped(set, current_res, current_res_over);
+    }
   }
 
   //KokkosTools::print(current_res);
@@ -795,7 +800,14 @@ int SolverManager<Node>::explicitSolver(const size_t & set, const size_t & stage
     current_du = linalg->getNewVector(set);
   }
 
-  if (this->applyExplicitMassInverse(set, current_res, current_du, stage)) {
+  bool update = true;
+  if (curl) {
+    this->applyExplicitCurl(sol[0], current_du, deltat*butcher_b[set](stage));
+  }
+  else {
+    update = this->applyExplicitMassInverse(set, current_res, current_du, stage);
+  }
+  if (update) {
 
     if (explicitMassInv[set].mode != ExplicitMassInverse::Mode::Lumped) {
       vector_RCP current_du_over;

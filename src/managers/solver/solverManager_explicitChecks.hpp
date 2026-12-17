@@ -12,6 +12,7 @@
 //   S symmetric:  <r_E^lin(x1, 0), x2> = <x1, r_E^lin(x2, 0)>
 //   F^T:          <-(1/eps) F^T x, d> = <x, r_E^lin(0, 0; d)>
 //   M symmetric:  <dt M^{-1} a, b> = <a, dt M^{-1} b>
+//   curl transp.: <C_h x, y> = <x, C_h^T y> ('exact B update', where every M_B^{-1} r_B(x) below reads -C_h x)
 //   mass check:   |P(wt a - M x)|_{D^-1} <= eps |wt P a|_{D^-1}, x the Chebyshev apply of a (Chebyshev sets only)
 //   CFL:          dt^2 lambda_max(M_E^{-1} K M_B^{-1} C)/(mu eps) <= 4 (symplectic Euler stability)
 //   averaged loss: (M~_E - M_E) E^N vs -(dt/2) r_E^lin(E^N, 0) at the final state, which has reached the
@@ -103,8 +104,13 @@ void SolverManager<Node>::checkExplicitAdjointOperators(const size_t numFwdSteps
     for (int it=0; it<300; ++it) {
       Teuchos::Array<ScalarT> nx(1), nz(1);
       x->norm2(nx);
-      this->explicitLinearResidual(1, xo, zero_B_over, resB);
-      this->applyExplicitMassInverse(1, resB, y);
+      if (explicit_cfg.curl_update) {
+        this->applyExplicitCurl(xo, y, deltat*butcher_b[1](0));
+      }
+      else {
+        this->explicitLinearResidual(1, xo, zero_B_over, resB);
+        this->applyExplicitMassInverse(1, resB, y);
+      }
       toOverlapped(1, yo, y);
       this->explicitLinearResidual(0, zero_E_over, yo, resE);
       this->applyExplicitMassInverse(0, resE, z);
@@ -133,7 +139,7 @@ void SolverManager<Node>::checkExplicitAdjointOperators(const size_t numFwdSteps
   };
   vector<ScalarT> relMass(2, -1.0);
   vector<ScalarT> lhsM(2), rhsM(2);
-  for (size_t set=0; set<2; ++set) {
+  for (size_t set=0; set<(explicit_cfg.curl_update ? 1 : 2); ++set) {
     vector_RCP a = (set == 0) ? x1 : y1, b = (set == 0) ? x2 : y2;
     vector_RCP r = linalg->getNewVector(set), xa = linalg->getNewVector(set), xb = linalg->getNewVector(set);
     r->assign(*a);
@@ -170,6 +176,15 @@ void SolverManager<Node>::checkExplicitAdjointOperators(const size_t numFwdSteps
       this->zeroExplicitFixedDOFs(set, q);
       relMass[set] = std::sqrt(invDiagNorm2(set, q)/invDiagNorm2(set, r));
     }
+  }
+  // The forward's local apply of C_h against the adjoint's transposed apply
+  ScalarT lhsCt = 0.0, rhsCt = 0.0;
+  if (explicit_cfg.curl_update) {
+    vector_RCP cx = linalg->getNewVector(1), cty = linalg->getNewVector(0);
+    this->applyExplicitCurl(x1o, cx, -1.0);
+    explicitCurl->apply(*y2, *cty, Teuchos::TRANS);
+    lhsCt = dotp(cx, y2);
+    rhsCt = dotp(x1, cty);
   }
   // Averaged loss at the final state: (M~_E - M_E) E^N, with M_E from the mass apply with the loss
   // weights switched off, against the loss term of the residual, -(dt/2) r_E^lin(E^N, 0). Fixed DOFs are
@@ -234,8 +249,13 @@ void SolverManager<Node>::checkExplicitAdjointOperators(const size_t numFwdSteps
     extractState(0, E0, 0);
     extractState(1, B0, 0);
     vector_RCP r = linalg->getNewVector(1), du = linalg->getNewVector(1);
-    this->explicitLinearResidual(1, E0, init[1], r, false);
-    this->applyExplicitMassInverse(1, r, du);
+    if (explicit_cfg.curl_update) {
+      this->applyExplicitCurl(E0, du, deltat*butcher_b[1](0));
+    }
+    else {
+      this->explicitLinearResidual(1, E0, init[1], r, false);
+      this->applyExplicitMassInverse(1, r, du);
+    }
     vector_RCP e = linalg->getNewVector(0), e0 = linalg->getNewVector(0);
     vector_RCP b = linalg->getNewVector(1), b0 = linalg->getNewVector(1);
     if (have_over) {
@@ -325,10 +345,15 @@ void SolverManager<Node>::checkExplicitAdjointOperators(const size_t numFwdSteps
         }
         this->explicitLinearResidual(0, En, Bn, r, false, p_n);
       }
+      else if (explicit_cfg.curl_update) {
+        this->applyExplicitCurl(Enp, du, deltat*butcher_b[1](0));
+      }
       else {
         this->explicitLinearResidual(1, Enp, zero_B_over, r, false);
       }
-      this->applyExplicitMassInverse(set, r, du);
+      if (set == 0 || !explicit_cfg.curl_update) {
+        this->applyExplicitMassInverse(set, r, du);
+      }
       vector_RCP a = (set == 0) ? Enp : Bnp, b = (set == 0) ? En : Bn;
       if (have_over) {
         linalg->exportVectorFromOverlappedReplace(set, diff, a);
@@ -351,9 +376,12 @@ void SolverManager<Node>::checkExplicitAdjointOperators(const size_t numFwdSteps
     auto rel = [](ScalarT a, ScalarT b) { return std::abs(a-b)/std::max(std::abs(a)+std::abs(b), 1.0e-300); };
     cout.precision(10);
     cout << endl << "[EXPLICIT-ADJOINT-CHECK] forward E step : |dE - dt M^-1 r_E| = " << stepErr[0] << "  |dE| = " << stepNorm[0] << endl;
-    cout << "[EXPLICIT-ADJOINT-CHECK] forward B step : |dB - dt M^-1 r_B| = " << stepErr[1] << "  |dB| = " << stepNorm[1] << endl;
+    const bool curl = explicit_cfg.curl_update;
+    cout << "[EXPLICIT-ADJOINT-CHECK] forward B step : " << (curl ? "|dB + dt C_h E| = " : "|dB - dt M^-1 r_B| = ")
+         << stepErr[1] << "  |dB| = " << stepNorm[1] << endl;
     if (checkHalf) {
-      cout << "[EXPLICIT-ADJOINT-CHECK] half step      : |B^0 - B(0) - (dt/2) M_B^-1 r_B(E^0)| = " << halfErr
+      cout << "[EXPLICIT-ADJOINT-CHECK] half step      : "
+           << (curl ? "|B^0 - B(0) + (dt/2) C_h E^0| = " : "|B^0 - B(0) - (dt/2) M_B^-1 r_B(E^0)| = ") << halfErr
            << "  |B^0 - B(0)| = " << halfNorm << "  |E^0 - E(0)| = " << initErrE << endl;
     }
     cout << "[EXPLICIT-ADJOINT-CHECK] objective grad : " << objCheck[0] << "  " << objCheck[1] << "  rel diff " << rel(objCheck[0],objCheck[1]) << endl;
@@ -367,7 +395,12 @@ void SolverManager<Node>::checkExplicitAdjointOperators(const size_t numFwdSteps
     cout << "[EXPLICIT-ADJOINT-CHECK] S symmetric  : " << lhsS << "  " << rhsS << "  rel diff " << rel(lhsS,rhsS) << endl;
     cout << "[EXPLICIT-ADJOINT-CHECK] F^T          : " << lhsF << "  " << rhsF << "  rel diff " << rel(lhsF,rhsF) << endl;
     cout << "[EXPLICIT-ADJOINT-CHECK] M_E^-1 symm. : " << lhsM[0] << "  " << rhsM[0] << "  rel diff " << rel(lhsM[0],rhsM[0]) << endl;
-    cout << "[EXPLICIT-ADJOINT-CHECK] M_B^-1 symm. : " << lhsM[1] << "  " << rhsM[1] << "  rel diff " << rel(lhsM[1],rhsM[1]) << endl;
+    if (curl) {
+      cout << "[EXPLICIT-ADJOINT-CHECK] curl transp. : " << lhsCt << "  " << rhsCt << "  rel diff " << rel(lhsCt,rhsCt) << endl;
+    }
+    else {
+      cout << "[EXPLICIT-ADJOINT-CHECK] M_B^-1 symm. : " << lhsM[1] << "  " << rhsM[1] << "  rel diff " << rel(lhsM[1],rhsM[1]) << endl;
+    }
     for (size_t set=0; set<2; ++set) {
       if (relMass[set] >= 0.0) {
         cout << "[EXPLICIT-MASS-CHECK] set " << setnames[set] << ": |P(wt a - M x)|_D^-1 / |wt P a|_D^-1 = "
@@ -458,8 +491,13 @@ void SolverManager<Node>::checkExplicitAdjointTangent(MrHyDE_OptVector & gradien
     this->applyExplicitMassInverse(0, resE, du);
     dE->update(1.0, *du, 1.0);
     toOverlapped(0, dE_over, dE);
-    this->explicitLinearResidual(1, dE_over, zero_B_over, resB);
-    this->applyExplicitMassInverse(1, resB, dub);
+    if (explicit_cfg.curl_update) {
+      this->applyExplicitCurl(dE_over, dub, deltat*butcher_b[1](0));
+    }
+    else {
+      this->explicitLinearResidual(1, dE_over, zero_B_over, resB);
+      this->applyExplicitMassInverse(1, resB, dub);
+    }
     dB_prev->assign(*dB);
     dB->update(1.0, *dub, 1.0);
     toOverlapped(1, dB_over, dB);
@@ -481,6 +519,91 @@ void SolverManager<Node>::checkExplicitAdjointTangent(MrHyDE_OptVector & gradien
          << "  rel diff " << std::abs(dJ-gdp)/std::max(std::abs(dJ)+std::abs(gdp),1.0e-300)
          << "  (sum|terms|: " << dJabs << ", " << gdpabs << ")" << endl << endl;
   }
+}
+
+// ========================================================================================
+// Probe of 'exact B update' at its first use: the full B residual at a random (E, B) against
+// M_B C_h E, with the B mass the mass solve would use
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::checkExplicitCurl() {
+  explicit_curl_checked = true;
+  const bool have_over = linalg->getHaveOverlapped();
+  vector_RCP E = linalg->getNewVector(0), Eo = linalg->getNewOverlappedVector(0);
+  vector_RCP B = linalg->getNewVector(1), Bo = linalg->getNewOverlappedVector(1);
+  vector_RCP r = linalg->getNewVector(1), ce = linalg->getNewVector(1), d = linalg->getNewVector(1);
+  // Values in [-1, 1) from a hash of the global ID, so the probe draws nothing from Tpetra's random pool
+  auto hashFill = [](vector_RCP & v, const uint64_t salt) {
+    auto map = v->getMap();
+    auto vals = v->getLocalViewHost(Tpetra::Access::OverwriteAll);
+    for (size_t i=0; i<vals.extent(0); ++i) {
+      uint64_t h = static_cast<uint64_t>(map->getGlobalElement(i)) + salt*0x9E3779B97F4A7C15ULL;
+      h = (h ^ (h >> 30))*0xBF58476D1CE4E5B9ULL;
+      h = (h ^ (h >> 27))*0x94D049BB133111EBULL;
+      vals(i,0) = static_cast<ScalarT>((h ^ (h >> 31)) >> 11)/4503599627370496.0 - 1.0;
+    }
+  };
+  hashFill(E, 1);
+  hashFill(B, 2);
+  {
+    // B at signed powers of two: the workset's dB/dt = B/dt - B/dt, fused into an FMA by the compiler, is then exactly 0
+    auto vals = B->getLocalViewHost(Tpetra::Access::ReadWrite);
+    for (size_t i=0; i<vals.extent(0); ++i) {
+      int ex;
+      std::frexp(vals(i,0), &ex);
+      vals(i,0) = std::ldexp(std::copysign(0.5, vals(i,0)), ex);
+    }
+  }
+  if (have_over) {
+    linalg->importVectorToOverlapped(0, Eo, E);
+    linalg->importVectorToOverlapped(1, Bo, B);
+  }
+  else {
+    Eo->assign(*E);
+    Bo->assign(*B);
+  }
+  this->explicitLinearResidual(1, Eo, Bo, r, false);
+  explicitCurl->localApply(*Eo, *ce, Teuchos::NO_TRANS, 1.0, 0.0);
+  if (assembler->matrix_free) {
+    vector_RCP ceo = linalg->getNewOverlappedVector(1), dov = linalg->getNewOverlappedVector(1);
+    if (have_over) {
+      linalg->importVectorToOverlapped(1, ceo, ce);
+    }
+    else {
+      ceo->assign(*ce);
+    }
+    assembler->updatePhysicsSet(1);
+    dov->putScalar(0.0);
+    assembler->applyMassMatrixFree(1, ceo, dov);
+    if (have_over) {
+      linalg->exportVectorFromOverlapped(1, d, dov);
+    }
+    else {
+      d->assign(*dov);
+    }
+  }
+  else {
+    explicitMass[1]->apply(*ce, *d);
+  }
+  d->update(1.0, *r, 1.0);
+  Teuchos::Array<typename Teuchos::ScalarTraits<ScalarT>::magnitudeType> nr(1), nd(1);
+  r->norm2(nr);
+  d->norm2(nd);
+  const ScalarT rel = nd[0]/std::max(nr[0], 1.0e-300);
+  const auto nnz = explicitCurl->getGlobalNumEntries();
+  const auto nB = explicitCurl->getGlobalNumRows();
+  const auto nE = explicitCurl->getDomainMap()->getGlobalNumElements();
+  std::ostringstream val;
+  val << std::scientific << std::setprecision(3) << rel;
+  if (Comm->getRank() == 0 && (verbosity >= 5 || explicit_cfg.operator_check)) {
+    cout << "[EXPLICIT-CURL] exact B update: C_h has " << nnz << " entries for " << nB << " B and " << nE
+         << " E DOFs; |r_B + M_B C_h E| / |r_B| = " << val.str() << " at a random (E, B)" << endl;
+  }
+  TEUCHOS_TEST_FOR_EXCEPTION(!(rel <= 1.0e-12), std::runtime_error,
+    "Error: 'Solver: exact B update' needs M_B C_h E = -r_B(E, B), but at a random (E, B) |r_B + M_B C_h E| / |r_B| = " +
+    val.str() + " > 1e-12: the B residual is not (dB/dt + curl E, V), or the B mass is not its consistent mass with "
+    "unit 'Mass weights' (with 'sparse mass format: true', entries below 'sparse mass TOL' are dropped from it).");
 }
 
 // ========================================================================================

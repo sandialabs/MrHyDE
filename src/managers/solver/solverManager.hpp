@@ -66,6 +66,7 @@ struct ExplicitSplitConfig {
   ScalarT mass_tol = 0.0;         // tolerance and iteration limit of the iterative mass solves
   int mass_maxit = 0;
   bool operator_check = false;    // 'Solver: explicit adjoint operator check'
+  bool curl_update = false;       // 'Solver: exact B update': B -= dt C_h E with the discrete curl C_h (applyExplicitCurl)
   vector<bool> control_block;     // current x/y/z = curl(p)[x/y/z] on the block
 };
 
@@ -263,6 +264,8 @@ public:
   void buildAuxiliaryCurl(const size_t & set,
                           const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
                           const std::vector<Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > > & blockMaps);
+  // Discrete curl C_h of 'exact B update': owned B rows, overlapped E columns.
+  void buildExplicitCurl();
   // Build nodal coordinates, lumped nodal mass, and the edge coordinates.
   void buildAuxiliaryNodalData(const size_t & set,
                                const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
@@ -410,6 +413,9 @@ public:
   // Throws if, with src_gate = 0, a set's residual at zero state and control is not zero at the current stage (time t).
   void checkExplicitSourceGate(const ScalarT & t, vector_RCP & zero_E_gate, vector_RCP & zero_B_over);
 
+  // Once per run: |r_B(E, B) + M_B C_h E| <= 1e-12 |r_B(E, B)| at a random (E, B), or throw.
+  void checkExplicitCurl();
+
   /**
    * @brief x = deltat*b(stage)*P M_set^{-1} P rhs, with the mass inverse explicitMassInv[set];
    *        P zeroes the fixed (Dirichlet) DOFs.
@@ -452,6 +458,9 @@ public:
    * @param[in,out] B_over Initial B on input, the staggered B^0 on output (overlapped)
    */
   void explicitHalfStepB(vector_RCP & E_over, vector_RCP & B_over);
+
+  // du = -wt C_h E on the owned B rows from the overlapped E; M_B C_h = K^T makes it wt M_B^{-1} r_B(E).
+  void applyExplicitCurl(vector_RCP & E_over, vector_RCP & du, const ScalarT & wt);
 
   /**
    * @brief Start state of a forward sweep: strong Dirichlet values and, with the second-order
@@ -603,6 +612,7 @@ public:
 
   bool use_checkpointing;        // Use Revolve checkpointing for the transient adjoint
   bool explicit_gate_checked = false; // explicitSplitAdjoint has checked, at every step, that src_gate = 0 leaves no constant residual
+  bool explicit_curl_checked = false; // checkExplicitCurl has run
   ExplicitSplitConfig explicit_cfg;   // set by setupExplicitSplit when fully_explicit
   ExplicitRecomputeState<Node> explicit_recompute; // empty outside a checkpointed explicitSplitAdjoint call
   int num_checkpoints;           // Checkpoint budget when use_checkpointing is true
@@ -656,6 +666,7 @@ public:
   vector<GO> explicitNumFixedDOF;                          // Global number of fixed DOFs per set
   vector<ExplicitMassInverse> explicitMassInv;             // Mass inverse per set, set by setupExplicitSplit
   vector<vector<vector_RCP> > explicitChebWork;            // Chebyshev workspace per set: d, q, then their overlapped copies
+  matrix_RCP explicitCurl;                                 // C_h of 'exact B update', set by buildExplicitCurl
   
   Teuchos::RCP<LA_MultiVector> diagParamMass; // Diagonal mass for parameters
   matrix_RCP paramMass;                      // Parameter mass matrix
@@ -699,6 +710,10 @@ public:
   Teuchos::TimeMonitor::getNewCounter("MrHyDE::SolverManager::nonlinearSolver()"); // Timer for nonlinear solver
   Teuchos::RCP<Teuchos::Time> explicitsolvertimer =
   Teuchos::TimeMonitor::getNewCounter("MrHyDE::SolverManager::explicitSolver()"); // Timer for explicit solves
+  Teuchos::RCP<Teuchos::Time> explicitcurltimer =
+  Teuchos::TimeMonitor::getNewCounter("MrHyDE::SolverManager::applyExplicitCurl()"); // Timer for the exact B update
+  Teuchos::RCP<Teuchos::Time> explicitcurlbuildtimer =
+  Teuchos::TimeMonitor::getNewCounter("MrHyDE::SolverManager::buildExplicitCurl()"); // Timer for building C_h
   
   Teuchos::RCP<Teuchos::Time> initsettimer =
   Teuchos::TimeMonitor::getNewCounter("MrHyDE::SolverManager::setInitial()"); // Timer for initial condition setup

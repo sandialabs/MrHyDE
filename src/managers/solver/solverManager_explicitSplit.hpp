@@ -120,8 +120,13 @@ void SolverManager<Node>::explicitHalfStepB(vector_RCP & E_over, vector_RCP & B_
   assembler->updateStage(0, current_time, deltat);
 
   vector_RCP r = linalg->getNewVector(1), du = linalg->getNewVector(1);
-  this->explicitLinearResidual(1, E_over, B_over, r, false);
-  this->applyExplicitMassInverse(1, r, du); // du = dt*b(0) P M_B^{-1} P r, with b(0) = 1 (FWE on B)
+  if (explicit_cfg.curl_update) {
+    this->applyExplicitCurl(E_over, du, deltat*butcher_b[1](0));
+  }
+  else {
+    this->explicitLinearResidual(1, E_over, B_over, r, false);
+    this->applyExplicitMassInverse(1, r, du); // du = dt*b(0) P M_B^{-1} P r, with b(0) = 1 (FWE on B)
+  }
 
   vector_RCP du_over = du;
   if (linalg->getHaveOverlapped()) {
@@ -129,6 +134,19 @@ void SolverManager<Node>::explicitHalfStepB(vector_RCP & E_over, vector_RCP & B_
     linalg->importVectorToOverlapped(1, du_over, du);
   }
   B_over->update(0.5, *du_over, 1.0);
+}
+
+// ========================================================================================
+// du = -wt C_h E on the owned B rows from the overlapped E: wt M_B^{-1} r_B(E) of 'exact B update'
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::applyExplicitCurl(vector_RCP & E_over, vector_RCP & du, const ScalarT & wt) {
+  Teuchos::TimeMonitor localtimer(*explicitcurltimer);
+  if (!explicit_curl_checked) {
+    this->checkExplicitCurl();
+  }
+  explicitCurl->localApply(*E_over, *du, Teuchos::NO_TRANS, -wt, 0.0);
 }
 
 // ========================================================================================
@@ -267,6 +285,8 @@ void SolverManager<Node>::explicitLinearResidual(const size_t & set, vector_RCP 
 //   Ebar^n  = dJ/dE^n + Ebar^{n+1} + r_E^lin(mu_E^{n+1}, -mu eps mu_B^n)  [= ... - (1/eps) S mu_E - C^T mu_B]
 //   mu_E^n  = dt M_E^{-1} Ebar^n
 //   dJ/dp_{n-1} = -(1/eps) F^T mu_E^n
+// With 'exact B update: true', dt M_B^{-1} r_B(E) is -dt C_h E with the discrete curl C_h (M_B C_h = C),
+// so mu_B is not formed and the term -C^T mu_B is -dt C_h^T Bbar^n.
 // r^lin is the residual with zero control and zero source (explicitLinearResidual, which holds
 // src_gate at 0 while it evaluates the residual).
 // Requires constant eps and mu, no Neumann (ABC) condition on B, the EM-energy objective, and a deck
@@ -469,17 +489,24 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
     Bbar->update(-1.0/(mu*eps), *resB, 1.0);
 
     // mu_B^n = dt M_B^{-1} Bbar^n
-    rhsB->assign(*Bbar);
-    this->applyExplicitMassInverse(1, rhsB, muB);
-    toOverlapped(1, muB_over, muB);
+    const bool curl = explicit_cfg.curl_update;
+    if (!curl) {
+      rhsB->assign(*Bbar);
+      this->applyExplicitMassInverse(1, rhsB, muB);
+      toOverlapped(1, muB_over, muB);
+      muB_over->scale(-mu*eps);
+    }
 
     // Ebar^n = dJ/dE^n + Ebar^{n+1} + r_E^lin(mu_E^{n+1}, -mu eps mu_B^n)
     Ebar->putScalar(0.0);
     postproc->addEnergyObjectiveGradState(0, E_n, wE(n)*eps, Ebar);
     Ebar->update(1.0, *Ebar_next, 1.0);
-    muB_over->scale(-mu*eps);
-    this->explicitLinearResidual(0, muE_next_over, muB_over, resE);
+    this->explicitLinearResidual(0, muE_next_over, curl ? zero_B_over : muB_over, resE);
     Ebar->update(1.0, *resE, 1.0);
+    if (curl) {
+      // dB^n/dE^n = -dt C_h, so Ebar^n gets -dt C_h^T Bbar^n in place of the mu_B term
+      explicitCurl->apply(*Bbar, *Ebar, Teuchos::TRANS, -deltat*butcher_b[1](0), 1.0);
+    }
 
     // mu_E^n = dt M_E^{-1} Ebar^n
     rhsE->assign(*Ebar);

@@ -17,7 +17,7 @@ def sh(cmd):
 desc = ''' AD-free adjoint of the fully explicit E/B split (3D Maxwell, 9-block z-slab on
 4 ranks, HCURL control in two blocks, absorbing sigma at both ends, EM-energy objective
 plus L2 and curl regularization, 25 steps; a current pulse in the middle block, multiplied
-by src_gate). Eleven decks:
+by src_gate). Fourteen decks:
   flag         explicit split second order: true, PEC z ends
   fwe_pec      first-order split, PEC z ends
   fwe_natural  first-order split, no Dirichlet condition
@@ -40,6 +40,10 @@ by src_gate). Eleven decks:
                (degree 1 on the diagonal E mass, 13 on B)
   flag_cheb4   flag with the Chebyshev mass inverse of degree 4 and the Gauss E
                mass, so the fixed-DOF mask acts inside the recurrence
+  fwe_pec_curl fwe_pec with 'exact B update: true' (B <- B - dt C_h E, C_h the discrete curl)
+  flag_curl    flag with 'exact B update: true', half step included
+  fwe_pec_curlcheb
+               fwe_pec_curl with the Chebyshev mass inverse at 'linear TOL: 1.0e-7'
 Each must pass, at round-off:
   [GRAD-CHECK] (central differences)       best rel_err <= 1e-8 (fwe_pec_noreg: 1e-11)
                                            at a step h > 0
@@ -53,7 +57,10 @@ Each must pass, at round-off:
                                            zero state and control vanished at every step
   [EXPLICIT-MASS] degree per set as listed in DEGREES, and every
   [EXPLICIT-MASS-CHECK] residual at most its printed bound (Chebyshev decks)
-Eleven guard decks are fwe_pec with one input the explicit adjoint cannot handle; each must
+  [EXPLICIT-CURL] printed once, C_h with 1744 entries, 436 B and 440 E DOFs, probe
+  <= 1e-12; forward |dE|, |dB| and the objective check within 1e-9 of the deck without
+  the flag (exact B update decks)
+Fourteen guard decks are fwe_pec with one input the explicit adjoint cannot handle; each must
 exit nonzero within 300 s and print its message:
   guard_srcgate    the source not multiplied by src_gate
   guard_objective  an integrated-response objective
@@ -70,6 +77,9 @@ exit nonzero within 300 s and print its message:
   guard_tetsparse  the sparsifying mass quadrature on tetrahedra
   guard_tetlump    'lump mass: true' on tetrahedra, with the sparsifying mass quadrature
                    off
+  guard_curllump   'exact B update' with 'lump mass: true'
+  guard_curlleap   'exact B update' with 'use leap frog: true' on B
+  guard_curlmassw  'exact B update' with B mass weight 2 (the probe stops the run)
 The objective is quadratic in the control, so the secant identity checks hessVec
 exactly; the finite-difference Hessian-vector table and the Hessian symmetry check are
 left to the longer version of this test in
@@ -147,7 +157,8 @@ def bar(text, grad_tol=1e-8):
   info['operator worst'] = worst
   return fails, info
 
-DEGREES = {'fwe_pec_cheb': {'Eeqn': 1, 'Beqn': 13}, 'flag_cheb4': {'Eeqn': 4, 'Beqn': 4}}
+DEGREES = {'fwe_pec_cheb': {'Eeqn': 1, 'Beqn': 13}, 'flag_cheb4': {'Eeqn': 4, 'Beqn': 4},
+           'fwe_pec_curlcheb': {'Eeqn': 1}}
 
 def cheb_checks(name, text):
   """Chebyshev decks: the degree per set, and every [EXPLICIT-MASS-CHECK] residual within its printed bound."""
@@ -165,16 +176,47 @@ def cheb_checks(name, text):
     fails.append('[EXPLICIT-MASS-CHECK] lines for %s, expected %s' % (sorted(seen), sorted(DEGREES[name])))
   return fails
 
+CURL_LINE = re.compile(r'\[EXPLICIT-CURL\] exact B update: C_h has (\d+) entries for (\d+) B and (\d+) E DOFs; '
+                       r'\|r_B \+ M_B C_h E\| / \|r_B\| = ' + NUM)
+FWD = re.compile(r'\[EXPLICIT-ADJOINT-CHECK\] (?:forward E step .*\|dE\| = |forward B step .*\|dB\| = |objective grad : )' + NUM)
+CURL_REF = {'fwe_pec_curl': 'fwe_pec', 'flag_curl': 'flag', 'fwe_pec_curlcheb': 'fwe_pec'}
+
+def curl_checks(name, text):
+  """Exact B update decks: one probe line for the slab's C_h, and the forward of the reference deck."""
+  fails = []
+  lines = CURL_LINE.findall(text)
+  if len(lines) != 1:
+    fails.append('%d [EXPLICIT-CURL] lines, expected 1' % len(lines))
+  else:
+    nnz, nb, ne, rel = lines[0]
+    if (int(nnz), int(nb), int(ne)) != (1744, 436, 440):
+      fails.append('C_h has %s entries for %s B and %s E DOFs, expected 1744, 436, 440' % (nnz, nb, ne))
+    if not fl(rel) <= 1e-12:
+      fails.append('probe %s > 1e-12' % rel)
+  if 'curl transp.' not in text or 'M_B^-1 symm.' in text:
+    fails.append('expected the curl transp. line in place of M_B^-1 symm.')
+  a = [fl(v) for v in FWD.findall(open('mrhyde_%s.log' % CURL_REF[name], errors='replace').read())]
+  b = [fl(v) for v in FWD.findall(text)]
+  if not a or len(a) != len(b):
+    fails.append('forward values: %d in %s, %d here, expected the same nonzero count' % (len(a), CURL_REF[name], len(b)))
+  else:
+    fails += ['forward value %.10e vs %.10e in %s' % (y, x, CURL_REF[name]) for x, y in zip(a, b)
+              if not abs(x - y) <= 1e-9 * abs(x)]
+  return fails
+
 GRAD_TOL = {'fwe_pec_noreg': 1e-11}
 sh('rm -f riesz.mm')
 for name in ('flag', 'fwe_pec', 'fwe_natural', 'fwe_pec_rows', 'fwe_pec_rows_wide',
-             'fwe_pec_toplevel', 'fwe_pec_p', 'fwe_pec_noreg', 'fwe_pec_lumped', 'fwe_pec_cheb', 'flag_cheb4'):
+             'fwe_pec_toplevel', 'fwe_pec_p', 'fwe_pec_noreg', 'fwe_pec_lumped', 'fwe_pec_cheb', 'flag_cheb4',
+             'fwe_pec_curl', 'flag_curl', 'fwe_pec_curlcheb'):
   log = 'mrhyde_%s.log' % name
   rc = sh('mpiexec -n 4 ../../mrhyde input_%s.yaml > %s 2>&1' % (name, log))
   text = open(log, errors='replace').read()
   fails, info = bar(text, GRAD_TOL.get(name, 1e-8))
   if name in DEGREES:
     fails += cheb_checks(name, text)
+  if name in CURL_REF:
+    fails += curl_checks(name, text)
   if rc != 0:
     fails.insert(0, 'exit %d' % rc)
   print('%s  %-12s %s' % ('pass' if not fails else 'FAIL', name,
@@ -212,6 +254,9 @@ GUARDS = [
   ('guard_tetlump', "'Solver: lump mass: true' with 'fully explicit: true' needs hexahedral elements in 3D "
                     "(the row-sum lumped edge mass is not consistent on other cells), but block eblock-0_0_0 has "
                     "Tetrahedron_4 elements; use 'use custom PCG: true' or 'matrix free: true' instead."),
+  ('guard_curllump', "'Solver: lump mass: false' (the exact update replaces the consistent-mass solve of B)"),
+  ('guard_curlleap', "the module maxwell alone in physics set Beqn, without 'use leap frog', on block eblock-0_0_0"),
+  ('guard_curlmassw', "Error: 'Solver: exact B update' needs M_B C_h E = -r_B(E, B), but at a random (E, B)"),
 ]
 for name, msg in GUARDS:
   log = 'mrhyde_%s.log' % name
