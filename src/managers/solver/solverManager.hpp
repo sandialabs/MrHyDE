@@ -18,7 +18,6 @@
 #include "parameterManager.hpp"
 #include "postprocessManager.hpp"
 #include "solutionStorage.hpp"
-#include "revolve.hpp"
 #include "trajectoryStore.hpp"
 #include "scopeGuards.hpp"
 #include "linearAlgebraInterface.hpp"
@@ -86,18 +85,6 @@ struct ExplicitMassInverse {
   bool exactlyLinear() const {
     return mode == Mode::Lumped || mode == Mode::Chebyshev || (mode == Mode::L2 && direct) || tol <= 1.0e-12;
   }
-};
-
-// Revolve schedule and checkpoints of one checkpointed explicitSplitAdjoint call, set up and freed by that call.
-template<class Node>
-struct ExplicitRecomputeState {
-  typedef Teuchos::RCP<Tpetra::MultiVector<ScalarT,LO,GO,Node> > vector_RCP;
-  std::unique_ptr<Revolve> schedule;
-  vector<vector_RCP> carried, stepped;    // [set]: state at the schedule's position, and one step past it
-  vector<vector<vector_RCP> > step_prev;  // [set][step]: step history for takeForwardStep
-  vector<vector<vector_RCP> > ckpt;       // [slot][set]
-  vector<ScalarT> ckpt_time;
-  ScalarT carried_time = 0.0;
 };
 
 /**
@@ -400,12 +387,10 @@ public:
    */
   void explicitSplitAdjoint(MrHyDE_OptVector & gradient);
 
-  // One forward step of the checkpointed explicit adjoint: u holds the state [set] of step j-1 (time t_prev) on entry, of step j on exit.
-  void explicitRecomputeStep(vector<vector_RCP> & u, const int j, const ScalarT t_prev, const ScalarT dt);
-
   // State [set] and time of forward step n for explicitSplitAdjoint, called for n = N, ..., 1, once each. A stored state
-  // re-points u_n[set] at the stored vector; a recomputed one is copied into u_n[set].
-  void explicitForwardState(const size_t n, vector<vector_RCP> & u_n, ScalarT & t_n);
+  // re-points u_n[set] at the stored vector; a checkpointed one is fetched from the trajectory and copied into u_n[set].
+  void explicitForwardState(const size_t n, vector<vector_RCP> & u_n, ScalarT & t_n,
+                            const Teuchos::RCP<TrajectoryStore<Node> > & trajectory, TrajectoryStepper<vector<vector_RCP> > & stepper);
 
   // Prints the operator checks ('explicit adjoint operator check: true') explicitSplitAdjoint runs before the sweep of a gradient.
   void checkExplicitAdjointOperators(const size_t numFwdSteps, vector_RCP & resE, vector_RCP & resB, vector_RCP & zero_B_over);
@@ -472,8 +457,7 @@ public:
   /**
    * @brief Start state of a forward sweep: strong Dirichlet values and, with the second-order
    *        E/B split, sol[1] replaced by a new vector holding B^0 after explicitHalfStepB.
-   *        transientSolver uses it for every forward sweep, and the checkpointed explicitSplitAdjoint
-   *        for the tangent sweep it recomputes. Needs current_time = start time.
+   *        transientSolver uses it for every forward sweep. Needs current_time = start time.
    * @param[in,out] sol Initial state [set] on input, the state the first step starts from on output
    */
   void setForwardStartState(vector<vector_RCP> & sol);
@@ -624,15 +608,9 @@ public:
   Teuchos::RCP<TrajectoryStore<Node> > state_store, tangent_store;
   vector<vector<vector_RCP> > recompute_history;   // step history for takeForwardStep during a recompute
 
-  bool use_checkpointing;        // Use Revolve checkpointing for the transient adjoint
   bool explicit_gate_checked = false; // explicitSplitAdjoint has checked, at every step, that src_gate = 0 leaves no constant residual
   bool explicit_curl_checked = false; // checkExplicitCurl has run
   ExplicitSplitConfig explicit_cfg;   // set by setupExplicitSplit when fully_explicit
-  ExplicitRecomputeState<Node> explicit_recompute; // empty outside a checkpointed explicitSplitAdjoint call
-  int num_checkpoints;           // Checkpoint budget when use_checkpointing is true
-  int num_forward_solves;        // Forward solves used by the last checkpointed gradient
-  bool forward_step_cut = false; // True if the last forward sweep cut its time step
-  vector<vector_RCP> forward_start_state; // [set] copy of the state the last forward sweep started from (checkpointed explicit adjoint)
   
   // Sets is_adjoint = adjoint and the matching sweep kind for its lifetime. On exit, also on throw, restores those and the
   // current_time, deltat, time indices, dynamic parameter index, incremental flags and averaged loss set it found.

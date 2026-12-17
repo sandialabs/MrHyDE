@@ -149,16 +149,6 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
       sol_out[1] = linalg->getNewOverlappedVector(1);
       sol_out[1]->assign(*(initial[1]));
     }
-    // The checkpointed explicit adjoint restarts from this copy rather than calling setInitial again:
-    // the sweep steps sol in place, and a second L2 projection of the initial data can differ in the
-    // last bits (and shifts the iterative solver's history for later projections)
-    if (use_checkpointing && fully_explicit && !postproc->is_incremental) {
-      forward_start_state.clear();
-      for (size_t set=0; set<sol.size(); ++set) {
-        forward_start_state.push_back(linalg->getNewOverlappedVector(set));
-        forward_start_state[set]->assign(*(sol[set]));
-      }
-    }
     
     postproc->record(sol,current_time,0,deltat,sol_out);
     if (!trajectory.is_null()) {
@@ -244,7 +234,6 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
 
       }
     }
-    forward_step_cut = (numCuts > 0);
     // If the final step doesn't fall when a write is requested, catch that here
     if (stepProg % postproc->write_frequency != 0 && postproc->write_solution) {
       postproc->writeSolution(sol_out, current_time);

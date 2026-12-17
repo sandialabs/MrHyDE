@@ -90,8 +90,6 @@ Comm(Comm_), settings(settings_), mesh(mesh_), disc(disc_), physics(physics_), a
   // Explicit integration mode - may disable some features
   fully_explicit = settings->sublist("Solver").get<bool>("fully explicit",false);
   this->parseTrajectoryCheckpointing();
-  use_checkpointing = ckpt_enabled && fully_explicit;
-  num_checkpoints = static_cast<int>(ckpt_settings.num_checkpoints);
   // Second-order E/B split (set 0 = {E}, set 1 = {B}, both FWE): the E set gets the source at
   // t_n + dt/2 (FWE-midpoint) and the averaged loss, unless the deck sets them itself
   explicit_split_second_order = settings->sublist("Solver").get<bool>("explicit split second order",false);

@@ -1,0 +1,19 @@
+%YAML 1.1
+---
+# input_stored with only the tangent of the Hessian-vector product checkpointed; the state stays stored.
+ANONYMOUS:
+  Mesh input file: input_stored.yaml
+  Physics input file: input_stored.yaml
+  Discretization input file: input_stored.yaml
+  Parameters input file: input_stored.yaml
+  Functions input file: input_stored.yaml
+  Solver input file: input_stored.yaml
+  Analysis input file: input_stored.yaml
+  Postprocess input file: input_stored.yaml
+  Solver:
+    Trajectory checkpointing:
+      type: revolve
+      number of checkpoints: 3
+      apply to: hessian
+      report: true
+...

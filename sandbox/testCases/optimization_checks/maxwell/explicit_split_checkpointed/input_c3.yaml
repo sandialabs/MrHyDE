@@ -201,6 +201,8 @@ ANONYMOUS:
     use sparsifying mass quadrature: true
     fully explicit: true
     sparse mass format: true
+    Trajectory checkpointing:
+      report: true
   Analysis:
     analysis type: ROL2
     forward state recovery type: checkpointing

@@ -250,10 +250,6 @@ void SolverManager<Node>::setupTrajectoryCheckpointing() {
 
   postproc->soln_checkpointed = ckpt_gradient;
   postproc->incr_soln_checkpointed = ckpt_hessian;
-  // The explicit split adjoint still recomputes its states with its own Revolve loop.
-  if (fully_explicit) {
-    return;
-  }
 
   vector<Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > > owned, overlapped;
   vector<Teuchos::RCP<Tpetra::Import<LO,GO,Node> > > importers;

@@ -1,0 +1,18 @@
+%YAML 1.1
+---
+# input_stored with the storage left to the chooser; a deck budget far above this run keeps every state in RAM.
+ANONYMOUS:
+  Mesh input file: input_stored.yaml
+  Physics input file: input_stored.yaml
+  Discretization input file: input_stored.yaml
+  Parameters input file: input_stored.yaml
+  Functions input file: input_stored.yaml
+  Solver input file: input_stored.yaml
+  Analysis input file: input_stored.yaml
+  Postprocess input file: input_stored.yaml
+  Solver:
+    Trajectory checkpointing:
+      type: auto
+      memory budget per rank: 100000
+      report: true
+...

@@ -1,0 +1,17 @@
+%YAML 1.1
+---
+# input_c3 as one gradient, written to grad_c3.field.<k>.mm.
+ANONYMOUS:
+  Mesh input file: input_c3.yaml
+  Physics input file: input_c3.yaml
+  Discretization input file: input_c3.yaml
+  Parameters input file: input_c3.yaml
+  Functions input file: input_c3.yaml
+  Solver input file: input_c3.yaml
+  Analysis input file: input_c3.yaml
+  Postprocess input file: input_c3.yaml
+  Analysis:
+    analysis type: forward+adjoint
+    write gradient to file: true
+    gradient storage file: grad_c3
+...

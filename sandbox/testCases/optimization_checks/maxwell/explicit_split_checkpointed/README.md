@@ -17,8 +17,8 @@ Problem: the slab deck of `../explicit_split_adjoint_checks` with the second-ord
 | `input_c10.yaml` | 10 checkpoints |
 | `input_guard_opcheck.yaml` | 3 checkpoints with `explicit adjoint operator check: true` (must stop) |
 
-One checkpoint is left out here: it recomputes N(N+1)/2 = 5050 steps per sweep (about 2-3
-minutes for this deck). The 25-step suite version covers it.
+One checkpoint is left out here: it re-solves (N-1)(N-2)/2 = 4851 steps per reverse sweep
+(about 2-3 minutes for this deck). The 25-step suite version covers it.
 
 ## Running
 
@@ -36,8 +36,8 @@ PASS or FAIL per check, and `run_check.sh` exits with the number of failures.
    algebraic and secant lines) is identical, character for character, to the stored run.
    The stored run prints the `[EXPLICIT-SRC-GATE]` line exactly once, so the checkpointed
    runs must too.
-2. Each `[EXPLICIT-CHECKPOINT]` line reports 100 steps and c checkpoints, recomputes
-   exactly the Revolve minimum number of steps (590 for c = 3, 322 for c = 10), and
-   leaves no E or B state in storage.
+2. Each reverse sweep's `**** Trajectory checkpointing:` line reports 100 steps and c
+   checkpoints, re-solves exactly p(100, c) - 99 steps (391 for c = 3, 123 for c = 10),
+   and leaves no E or B state in storage.
 3. The operator-check deck stops with nonzero exit and the message
    `'explicit adjoint operator check' reads the stored forward states`.

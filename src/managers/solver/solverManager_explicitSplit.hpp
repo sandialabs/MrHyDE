@@ -242,8 +242,8 @@ void SolverManager<Node>::explicitLinearResidual(const size_t & set, vector_RCP 
 
   // r is affine; its constant part (physical sources, nonzero boundary data) must be multiplied by
   // src_gate in the deck. With the gate at 0 the residual is the linear part itself; a constant term
-  // left out would stay in the result (explicitSplitAdjoint checks for one in its first sweep). The guard restores the value the gate
-  // had (already 0 inside the checkpointed second-order sweep of the Hessian).
+  // left out would stay in the result (explicitSplitAdjoint checks for one in its first sweep).
+  // The guard restores the value the gate had.
   TEUCHOS_TEST_FOR_EXCEPTION(!params->isParameter("src_gate"), std::runtime_error,
     "Error: the explicit adjoint requires the inactive scalar parameter 'src_gate' "
     "(wrap the physical source as src_gate*(...) in Functions).");
@@ -297,7 +297,8 @@ void SolverManager<Node>::explicitLinearResidual(const size_t & set, vector_RCP 
 // homogeneous quadratic in (E, B), so H v = -(1/eps) F^T mu_E with the same sweep driven by
 // dJ/du at the tangent states w = (dE, dB) instead of the forward states. incrementalForwardModel
 // computes w with the explicit forward itself (control v, physical source gated off by src_gate)
-// and stores it in incr_soln. Its strong Dirichlet data come from the deck, so they must be zero.
+// and stores it in incr_soln, or records it in the tangent trajectory when the tangent is checkpointed.
+// Its strong Dirichlet data come from the deck, so they must be zero.
 // ========================================================================================
 
 template<class Node>
@@ -326,22 +327,15 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
   auto & soln_source = incremental ? postproc->incr_soln : postproc->soln;
   int store_index = 0;
   size_t numFwdSteps = 0;
-  if (use_checkpointing) {
+  Teuchos::RCP<TrajectoryStore<Node> > trajectory = this->checkpointedTrajectory(incremental);
+  TrajectoryStepper<vector<vector_RCP> > stepper;
+  if (!trajectory.is_null()) {
     // Nothing is stored: the states are recomputed from checkpoints (see "forward states" below)
-    TEUCHOS_TEST_FOR_EXCEPTION(forward_step_cut, std::runtime_error,
-                               "Error: the explicit adjoint requires a fixed time step (no time step cuts).");
     TEUCHOS_TEST_FOR_EXCEPTION(use_restart, std::runtime_error,
                                "Error: the checkpointed explicit adjoint does not support a restart solution "
                                "(the forward sweep steps the restart vectors in place).");
-    // Count the steps as the loop of transientSolver takes them
-    const ScalarT timetol = final_time*1.0e-6;
-    ScalarT step_time = initial_time;
-    while (step_time < final_time - timetol) {
-      step_time += deltat;
-      ++numFwdSteps;
-    }
-    TEUCHOS_TEST_FOR_EXCEPTION(numFwdSteps < 1, std::runtime_error,
-                               "Error: the checkpointed explicit adjoint needs at least one time step.");
+    numFwdSteps = trajectory->numRecordedSteps();
+    stepper = this->recomputeStepper(incremental);
   }
   else {
     numFwdSteps = soln_source[0]->getTotalTimes(store_index)-1;
@@ -397,53 +391,7 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
   // ---------------------------- forward states ----------------------------
 
   // The sweep needs the forward state (E^n, B^n) and its time t_n for n = N, N-1, ..., 1, in that order.
-  // Stored: read it back. Checkpointed: a Revolve (Algorithm 799) schedule keeps num_checkpoints states and
-  // recomputes the others from the nearest one, starting from the copy the forward sweep kept of its start
-  // state (forward_start_state), or for the tangent sweep from zero through setForwardStartState, as the
-  // tangent forward starts. The recomputed steps repeat the forward operations in the same order, so the
-  // states are the forward ones bit for bit.
-  ExplicitRecomputeState<Node> & rc = explicit_recompute;
-  rc = ExplicitRecomputeState<Node>();
-  rc.carried_time = initial_time;
-  if (use_checkpointing) {
-    rc.schedule = std::make_unique<Revolve>(static_cast<int>(numFwdSteps), num_checkpoints);
-    // Revolve keeps checkpoints at distinct steps 0..N-1, so more than N slots are never used
-    const int num_slots = std::min(num_checkpoints, static_cast<int>(numFwdSteps));
-    rc.ckpt.resize(num_slots);
-    rc.ckpt_time.assign(num_slots, initial_time);
-    for (int slot=0; slot<num_slots; ++slot) {
-      for (size_t set=0; set<setnames.size(); ++set) {
-        rc.ckpt[slot].push_back(linalg->getNewOverlappedVector(set));
-      }
-    }
-    for (size_t set=0; set<setnames.size(); ++set) {
-      rc.stepped.push_back(linalg->getNewOverlappedVector(set));
-      vector<vector_RCP> c_prev;
-      for (int step=0; step<maxnumsteps[set]; ++step) {
-        c_prev.push_back(linalg->getNewOverlappedVector(set));
-      }
-      rc.step_prev.push_back(c_prev);
-    }
-    if (incremental) {
-      // The tangent sweep starts from zero (incrementalForwardModel), then gets the same start treatment
-      SweepScope forward(*this);
-      current_time = initial_time;
-      for (size_t set=0; set<setnames.size(); ++set) {
-        rc.carried.push_back(linalg->getNewOverlappedVector(set));
-        rc.carried[set]->putScalar(0.0);
-      }
-      this->setForwardStartState(rc.carried);
-    }
-    else {
-      TEUCHOS_TEST_FOR_EXCEPTION(forward_start_state.size() != setnames.size(), std::runtime_error,
-                                 "Error: the checkpointed explicit adjoint found no start state from a forward sweep.");
-      for (size_t set=0; set<setnames.size(); ++set) {
-        rc.carried.push_back(linalg->getNewOverlappedVector(set));
-        rc.carried[set]->assign(*(forward_start_state[set]));
-      }
-    }
-    num_forward_solves = 0;
-  }
+  // Stored: read it back. Checkpointed: fetch it from the trajectory the forward sweep recorded.
 
   // ---------------------------- backward sweep ----------------------------
 
@@ -470,7 +418,7 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
     }
 
     ScalarT t_n = 0.0;
-    this->explicitForwardState(n, u_n, t_n);
+    this->explicitForwardState(n, u_n, t_n, trajectory, stepper);
 
     // The linear residual parts do not depend on time; t_n is the time of the forward step n -> n+1
     current_time = t_n;
@@ -550,46 +498,21 @@ void SolverManager<Node>::explicitSplitAdjoint(MrHyDE_OptVector & gradient) {
     }
   }
 
-  if (use_checkpointing && Comm->getRank() == 0) {
-    // States held in full storage should be 0: that is the memory saving
-    size_t stored[2] = {0, 0};
-    for (size_t set=0; set<2; ++set) {
-      vector<vector<ScalarT> > all_times = soln_source[set]->extractAllTimes();
-      stored[set] = all_times.size() > 0 ? all_times[0].size() : 0;
+  if (!trajectory.is_null() && numFwdSteps > 0 && Comm->getRank() == 0 && ckpt_settings.report) {
+    size_t stored_states = 0;
+    for (size_t set=0; set<soln_source.size(); ++set) {
+      for (const auto & times : soln_source[set]->extractAllTimes()) {
+        stored_states += times.size();
+      }
     }
-    cout << "[EXPLICIT-CHECKPOINT] " << (incremental ? "tangent" : "forward") << " states: steps " << numFwdSteps
-         << ", checkpoints " << num_checkpoints << ", steps recomputed " << num_forward_solves
-         << " (Revolve minimum " << numFwdSteps + Revolve::minExtraForwardSteps(numFwdSteps, num_checkpoints)
-         << "), states in storage " << stored[0] << " E, " << stored[1] << " B" << endl;
+    cout << trajectory->summary(stored_states) << endl;
   }
 
   if (!incremental && explicit_cfg.operator_check && params->num_discretized_params > 0) {
     this->checkExplicitAdjointTangent(gradient, numFwdSteps, resE, resB, zero_B_over);
   }
 
-  // Free the checkpoints before the next forward sweep
-  explicit_recompute = ExplicitRecomputeState<Node>();
-
   debugger->print(1, "******** Finished SolverManager::explicitSplitAdjoint");
-}
-
-// ========================================================================================
-// One recomputed forward step of the checkpointed explicit adjoint (see the declaration)
-// ========================================================================================
-
-template<class Node>
-void SolverManager<Node>::explicitRecomputeStep(vector<vector_RCP> & u, const int j, const ScalarT t_prev, const ScalarT dt) {
-  current_time = t_prev;
-  deltat = dt;
-  params->updateDynamicParams(j-1);
-  assembler->updateTimeStep(j-1);
-  int status = 0;
-  for (size_t set=0; set<u.size(); ++set) {
-    status += this->takeForwardStep(set, u, explicit_recompute.step_prev[set], j-1);
-  }
-  TEUCHOS_TEST_FOR_EXCEPTION(status != 0, std::runtime_error,
-                             "Error: a forward step failed while the explicit adjoint recomputed it from a checkpoint.");
-  ++num_forward_solves;
 }
 
 // ========================================================================================
@@ -597,8 +520,10 @@ void SolverManager<Node>::explicitRecomputeStep(vector<vector_RCP> & u, const in
 // ========================================================================================
 
 template<class Node>
-void SolverManager<Node>::explicitForwardState(const size_t n, vector<vector_RCP> & u_n, ScalarT & t_n) {
-  if (!use_checkpointing) {
+void SolverManager<Node>::explicitForwardState(const size_t n, vector<vector_RCP> & u_n, ScalarT & t_n,
+                                               const Teuchos::RCP<TrajectoryStore<Node> > & trajectory,
+                                               TrajectoryStepper<vector<vector_RCP> > & stepper) {
+  if (trajectory.is_null()) {
     auto & soln_source = postproc->is_incremental_adjoint ? postproc->incr_soln : postproc->soln;
     int store_index = 0;
     for (size_t set=0; set<u_n.size(); ++set) {
@@ -608,55 +533,11 @@ void SolverManager<Node>::explicitForwardState(const size_t n, vector<vector_RCP
     t_n = soln_source[0]->getSpecificTime(store_index, n);
     return;
   }
-  ExplicitRecomputeState<Node> & rc = explicit_recompute;
-  SweepScope forward(*this);
-  while (true) {
-    const int prev_position = rc.schedule->getRangeStart();
-    RevolveAction action = rc.schedule->next();
-    if (action == RevolveAction::Advance) {
-      for (int k=prev_position+1; k<=rc.schedule->getRangeStart(); ++k) {
-        this->explicitRecomputeStep(rc.carried, k, rc.carried_time, deltat);
-        rc.carried_time += deltat;
-      }
-    }
-    else if (action == RevolveAction::Store) {
-      // next() has already claimed the slot, so the count points one past it
-      const int slot = rc.schedule->getNumCheckpointsStored() - 1;
-      TEUCHOS_TEST_FOR_EXCEPTION(slot < 0 || slot >= static_cast<int>(rc.ckpt.size()), std::runtime_error,
-                                 "Error: the Revolve schedule stored checkpoint " + std::to_string(slot) +
-                                 ", but the explicit adjoint has " + std::to_string(rc.ckpt.size()) + " slots.");
-      for (size_t set=0; set<rc.carried.size(); ++set) {
-        rc.ckpt[slot][set]->assign(*(rc.carried[set]));
-      }
-      rc.ckpt_time[slot] = rc.carried_time;
-    }
-    else if (action == RevolveAction::Restore) {
-      const int slot = rc.schedule->getNumCheckpointsStored() - 1;
-      for (size_t set=0; set<rc.carried.size(); ++set) {
-        rc.carried[set]->assign(*(rc.ckpt[slot][set]));
-      }
-      rc.carried_time = rc.ckpt_time[slot];
-    }
-    else if (action == RevolveAction::FirstReverse || action == RevolveAction::Reverse) {
-      // A reversal at range_start hands over step k = range_start + 1, one step past the carried state
-      const int k = rc.schedule->getRangeStart() + 1;
-      TEUCHOS_TEST_FOR_EXCEPTION(k != static_cast<int>(n), std::runtime_error,
-                                 "Error: the Revolve schedule reversed step " + std::to_string(k) +
-                                 ", but the explicit adjoint needs step " + std::to_string(n) + ".");
-      for (size_t set=0; set<rc.carried.size(); ++set) {
-        rc.stepped[set]->assign(*(rc.carried[set]));
-      }
-      this->explicitRecomputeStep(rc.stepped, k, rc.carried_time, deltat);
-      for (size_t set=0; set<u_n.size(); ++set) {
-        u_n[set]->assign(*(rc.stepped[set]));
-      }
-      t_n = rc.carried_time + deltat;
-      return;
-    }
-    else {
-      TEUCHOS_TEST_FOR_EXCEPTION(true, std::runtime_error,
-                                 "Error: the Revolve schedule stopped (status " + std::to_string(rc.schedule->getStatus()) +
-                                 ") before the explicit adjoint reached step " + std::to_string(n) + ".");
-    }
+  vector<vector_RCP> u_k, u_km1;
+  ScalarT t_km1 = 0.0;
+  trajectory->fetch(static_cast<int>(n), stepper, u_k, u_km1, t_km1);
+  for (size_t set=0; set<u_n.size(); ++set) {
+    u_n[set]->assign(*(u_k[set]));
   }
+  t_n = trajectory->time(static_cast<int>(n));
 }

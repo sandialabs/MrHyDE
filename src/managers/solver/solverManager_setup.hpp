@@ -1579,19 +1579,10 @@ void SolverManager<Node>::setupExplicitSplit() {
       }
     }
 
-    if (use_checkpointing) {
+    if (ckpt_gradient) {
       if (explicit_cfg.operator_check) {
         fail += "\n  'explicit adjoint operator check: false' under checkpointing "
                 "('explicit adjoint operator check' reads the stored forward states)";
-      }
-      if (!multiscale_manager.is_null() && multiscale_manager->subgridModels.size() > 0) {
-        fail += "\n  no subgrid models under checkpointing";
-      }
-      if (num_checkpoints < 1) {
-        fail += "\n  'Analysis: number of checkpoints' >= 1";
-      }
-      if (ckpt_settings.type != CheckpointType::Revolve || ckpt_settings.num_checkpoints < 1 || !ckpt_gradient || !ckpt_hessian) {
-        fail += "\n  'type: revolve' with an integer 'number of checkpoints' and 'apply to: both' under checkpointing";
       }
     }
 

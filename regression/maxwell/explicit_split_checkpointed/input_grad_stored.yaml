@@ -1,0 +1,17 @@
+%YAML 1.1
+---
+# input_stored as one gradient, written to grad_stored.field.<k>.mm.
+ANONYMOUS:
+  Mesh input file: input_stored.yaml
+  Physics input file: input_stored.yaml
+  Discretization input file: input_stored.yaml
+  Parameters input file: input_stored.yaml
+  Functions input file: input_stored.yaml
+  Solver input file: input_stored.yaml
+  Analysis input file: input_stored.yaml
+  Postprocess input file: input_stored.yaml
+  Analysis:
+    analysis type: forward+adjoint
+    write gradient to file: true
+    gradient storage file: grad_stored
+...
