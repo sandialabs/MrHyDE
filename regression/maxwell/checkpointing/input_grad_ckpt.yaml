@@ -1,0 +1,20 @@
+%YAML 1.1
+---
+ANONYMOUS:
+  Mesh input file: input_grad.yaml
+  Physics input file: input_grad.yaml
+  Discretization input file: input_grad.yaml
+  Parameters input file: input_grad.yaml
+  Functions input file: input_grad.yaml
+  Solver input file: input_grad.yaml
+  Analysis input file: input_grad.yaml
+  Postprocess input file: input_grad.yaml
+  Solver:
+    Trajectory checkpointing:
+      type: revolve
+      number of checkpoints: 2
+      apply to: gradient
+      report: true
+  Analysis:
+    gradient storage file: grad_ckpt
+...

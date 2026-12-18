@@ -1,0 +1,18 @@
+%YAML 1.1
+---
+# Guard deck: the EM energy switched on at t = 50 fs, a time window the explicit adjoint does not
+# see; the run must stop before its forward.
+ANONYMOUS:
+  Mesh input file: input_fwe_pec.yaml
+  Physics input file: input_fwe_pec.yaml
+  Discretization input file: input_fwe_pec.yaml
+  Parameters input file: input_fwe_pec.yaml
+  Functions input file: input_fwe_pec.yaml
+  Solver input file: input_fwe_pec.yaml
+  Analysis input file: input_fwe_pec.yaml
+  Postprocess input file: input_fwe_pec.yaml
+  Postprocess:
+    Objective functions:
+      EM Energy:
+        function: '(t>50.0e-15)*(0.5*permittivity*(E[x]*E[x]+E[y]*E[y]+E[z]*E[z]) + 0.5/permeability*(B[x]*B[x]+B[y]*B[y]+B[z]*B[z]))'
+...

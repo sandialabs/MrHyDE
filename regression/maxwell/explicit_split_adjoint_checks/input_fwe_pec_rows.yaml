@@ -1,0 +1,17 @@
+%YAML 1.1
+---
+# fwe_pec with the control on the regularized blocks' rows only (Parameter Riesz map of type regularizer).
+ANONYMOUS:
+  Mesh input file: input_fwe_pec.yaml
+  Physics input file: input_fwe_pec.yaml
+  Discretization input file: input_fwe_pec.yaml
+  Parameters input file: input_fwe_pec.yaml
+  Functions input file: input_fwe_pec.yaml
+  Solver input file: input_fwe_pec.yaml
+  Analysis input file: input_fwe_pec.yaml
+  Postprocess input file: input_fwe_pec.yaml
+  Solver:
+    Parameter Riesz map:
+      type: regularizer
+      output file: riesz.mm
+...

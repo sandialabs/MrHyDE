@@ -1,0 +1,19 @@
+%YAML 1.1
+---
+# input_stored with the settings for a large run: 'exact B update', the Chebyshev mass inverse, and the storage left to the chooser.
+ANONYMOUS:
+  Mesh input file: input_stored.yaml
+  Physics input file: input_stored.yaml
+  Discretization input file: input_stored.yaml
+  Parameters input file: input_stored.yaml
+  Functions input file: input_stored.yaml
+  Solver input file: input_stored.yaml
+  Analysis input file: input_stored.yaml
+  Postprocess input file: input_stored.yaml
+  Solver:
+    exact B update: true
+    mass inverse: Chebyshev
+    Trajectory checkpointing:
+      type: auto
+      report: true
+...

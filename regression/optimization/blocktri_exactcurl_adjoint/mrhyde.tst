@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 
-import os, sys, random
+import os, re, sys, random
 sys.path.append("../../scripts")
 sys.path.append("../../../scripts/data_processing")
 from mrhyde_test_support import *
-from parse_log import Results, inner_krylov_history, rol_rows, timer_calls, trust_region_rows
+from parse_log import Results, inner_krylov_history, rol_rows, timer_calls, trajectory_summaries, trust_region_rows
 
 its = mrhyde_test_support(''' Exact-curl block-triangular state solves, upper triangle and
 'triangle: full' block LU, must give the direct solver's gradient and trust-region step; adjoint
-sweeps rely on 'split residual scaling'. ''')
+sweeps rely on 'split residual scaling'. The ckpt decks repeat direct and exact-curl with the
+forward states recomputed from Revolve checkpoints in the gradient and Hessian sweeps. ''')
 its.opts.verbose = True
 
 #TESTING active
@@ -27,7 +28,7 @@ for s in range(NSLABS):
     for _ in range(NSP):
       f.write('%.17e\n' % (1.0e-3 * rng.gauss(0.0, 1.0)))
 
-DECKS = ['direct', 'exactcurl', 'lu']
+DECKS = ['direct', 'exactcurl', 'lu', 'ckpt', 'ckpt_exactcurl']
 logs = {}
 for name in DECKS:
   log = 'mrhyde_%s.log' % name
@@ -46,7 +47,8 @@ for name in DECKS:
           'CG %s flag %s' % (step1[name].get('iterCG'), step1[name].get('flagCG')))
 
 # The preconditioner changes the state solves, not H, so the CG count stays within a few.
-for name, label in [('exactcurl', 'exact-curl'), ('lu', 'block LU')]:
+for name, label in [('exactcurl', 'exact-curl'), ('lu', 'block LU'), ('ckpt', 'checkpointed direct'),
+                    ('ckpt_exactcurl', 'checkpointed exact-curl')]:
   cg, cg0 = step1[name].get('iterCG'), step1['direct'].get('iterCG')
   res.add(None not in (cg, cg0) and abs(cg - cg0) <= 3, '|CG %s - CG direct| <= 3' % label,
           '%s vs %s' % (cg, cg0))
@@ -60,6 +62,13 @@ for name, label in [('exactcurl', 'exact-curl'), ('lu', 'block LU')]:
             '%.7e vs %.7e (rel %.2e)' % (g, g0, rel))
 
 # Inner solves are CG and the Riesz map is factored, so ICGS calls = outer solves + outer iterations.
+for name in ('ckpt', 'ckpt_exactcurl'):
+  sweeps = trajectory_summaries(lines[name])
+  state = sum(1 for s in sweeps if s['kind'] == 'state')
+  tangent = sum(1 for s in sweeps if s['kind'] == 'tangent')
+  res.add(state > 0 and tangent > 0 and all(s['resolves'] == s['predicted'] and s['stored'] == 0 for s in sweeps),
+          '%s gradient and Hessian sweeps recompute from checkpoints' % name,
+          '%d sweeps, %d second-order' % (len(sweeps), tangent))
 ortho = timer_calls(lines['lu'], 'Belos: ICGS[2]: Orthogonalization')
 solves = timer_calls(lines['lu'], 'MrHyDE::LinearAlgebraInterface::linearSolver*()')
 if not ortho or not solves:
@@ -89,5 +98,6 @@ res.add(len(fwd) > 1 and len(adj) > 0 and contiguous(fwd) and contiguous(adj),
 
 bad = res.write()
 if its.opts.clean and not (status or bad):
-  its.call('rm -f mrhyde_direct.log mrhyde_exactcurl.log mrhyde_lu.log inner_lu.log v.field.*.mm')
+  its.call('rm -f mrhyde_direct.log mrhyde_exactcurl.log mrhyde_lu.log mrhyde_ckpt.log mrhyde_ckpt_exactcurl.log '
+           'inner_lu.log v.field.*.mm')
 sys.exit(status + bad)

@@ -126,8 +126,11 @@ namespace MrHyDE {
     /** @brief Update parameters by name string type. */
     void updateParams(const std::vector<ScalarT> & newparams, const std::string & stype);
 
-    /** @brief Set specific parameter values by parameter name. */
-    void setParam(const std::vector<ScalarT> & newparams, const std::string & name);
+    /** @brief Set specific parameter values by parameter name (print: report old and new values at verbosity > 0). */
+    void setParam(const std::vector<ScalarT> & newparams, const std::string & name, const bool & print = true);
+
+    /** @brief Current values of a parameter, by name (empty if there is no such parameter). */
+    std::vector<ScalarT> getParam(const std::string & name);
 
     /** @brief Returns parameter arrays (active, inactive, stochastic...). */
     std::vector<Teuchos::RCP<std::vector<ScalarT> > > getParams(const int & type);
@@ -247,6 +250,7 @@ namespace MrHyDE {
 
     Teuchos::RCP<const LA_Map> control_map;                    // Rows the control lives on; null: every row
     Teuchos::RCP<LA_Import> to_control;                        // param_owned_map -> control_map; null: identity
+    std::string control_blocks_key = "'Solver: Parameter Riesz map: blocks'"; // Deck key that sets control_map's blocks
     uint64_t layout_check = 0;                                 // Hash of the owned elements' global ids; set for binary parameter files
 
     bool have_dynamic_discretized;                             // Whether discretized parameters change in time

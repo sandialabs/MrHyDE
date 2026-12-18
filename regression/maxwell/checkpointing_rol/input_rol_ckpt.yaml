@@ -1,0 +1,54 @@
+%YAML 1.1
+---
+ANONYMOUS:
+  Mesh input file: ../checkpointing/input_grad.yaml
+  Physics input file: ../checkpointing/input_grad.yaml
+  Discretization input file: ../checkpointing/input_grad.yaml
+  Parameters input file: ../checkpointing/input_grad.yaml
+  Functions input file: ../checkpointing/input_grad.yaml
+  Solver input file: ../checkpointing/input_grad.yaml
+  Analysis input file: ../checkpointing/input_grad.yaml
+  Postprocess input file: ../checkpointing/input_grad.yaml
+  Solver:
+    Trajectory checkpointing:
+      type: revolve
+      number of checkpoints: 3
+      apply to: both
+      report: true
+  Analysis:
+    analysis type: ROL2
+    write gradient to file: false
+    ROL2:
+      General:
+        Output Level: 2
+        FD Check Seed: 3
+        FD Check Random Seed: 42
+        FD Check Random Scale: 1.0e-8
+        Do grad+hessvec check: true
+        Do exact hessvec check: true
+        Do algebraic hessvec check: true
+        Do secant identity check: true
+        HessVec Precond Mode: identity
+        Secant:
+          Type: Limited-Memory BFGS
+          Use as Preconditioner: false
+          Use as Hessian: false
+          Maximum Storage: 20
+        Krylov:
+          Type: Conjugate Gradients
+          Absolute Tolerance: 1.0e+300
+          Relative Tolerance: 1.0e-10
+          Iteration Limit: 50
+          Verbosity: 1
+      Step:
+        Type: Trust Region
+        Trust Region:
+          Subproblem Solver: Truncated CG
+          Initial Radius: 1.0e10
+          Subproblem Model: Kelley-Sachs
+      Status Test:
+        Gradient Tolerance: 1.0e-6
+        Use Relative Tolerances: true
+        Step Tolerance: 1.0e-50
+        Iteration Limit: 1
+...

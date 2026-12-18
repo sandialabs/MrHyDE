@@ -95,70 +95,95 @@ bool PostprocessManager<Node>::useCurrentTimeForDFT(
 
 template <class Node>
 void PostprocessManager<Node>::record(vector<vector_RCP> &current_soln, const ScalarT &current_time,
-                                      const int &stepnum, const ScalarT &deltat) { //EB
-    
-    // Determine if we want to collect QoI, objectives, etc.
-    bool write_this_step = false;
-    if (stepnum % write_frequency == 0) {
-        write_this_step = true;
-    }
-    
-    // Determine if we want to write to exodus on this time step
-    bool write_exodus_this_step = false;
-    if (stepnum % exodus_write_frequency == 0) {
-        write_exodus_this_step = true;
-    }
-    
-    if (!is_incremental && nf2ff.save &&
-        this->useCurrentTimeForDFT(nf2ff_ports, current_time)) {
-        this->accumulateNF2FF(current_soln, current_time, deltat);
-    }
-    if (!is_incremental && lumped_port_parameters.save &&
-        this->useCurrentTimeForDFT(lumped_port_parameter_ports, current_time)) {
-        this->accumulateLumpedPortParameters(current_soln, current_time, deltat);
-    }
+                                      const int &stepnum, const ScalarT &deltat) {
+  this->record(current_soln, current_time, stepnum, deltat, current_soln);
+}
 
-    // Write to exodus if requested and within user-defined time window for output
-    if (!is_incremental && write_exodus_this_step && current_time + 1.0e-100 >= exodus_record_start && current_time - 1.0e-100 <= exodus_record_stop) {
-        if (write_solution) {
-            this->writeSolution(current_soln, current_time);
-        }
+// ========================================================================================
+// As above, but the exodus output, the DFT accumulators (NF2FF, lumped ports), errors, flux
+// responses, integrated quantities, weighted norm and sensors use output_soln, while the
+// objectives and responses, storage and writeStateToFile keep current_soln
+// ========================================================================================
+
+template <class Node>
+void PostprocessManager<Node>::record(vector<vector_RCP> &current_soln, const ScalarT &current_time,
+                                      const int &stepnum, const ScalarT &deltat,
+                                      vector<vector_RCP> &output_soln) {
+  this->record(current_soln, current_time, stepnum, deltat, output_soln, current_soln);
+}
+
+// ========================================================================================
+// As above, but the objectives and responses use objective_soln
+// ========================================================================================
+
+template <class Node>
+void PostprocessManager<Node>::record(vector<vector_RCP> &current_soln, const ScalarT &current_time,
+                                      const int &stepnum, const ScalarT &deltat,
+                                      vector<vector_RCP> &output_soln,
+                                      vector<vector_RCP> &objective_soln) {
+
+  // Determine if we want to collect QoI, objectives, etc.
+  bool write_this_step = false;
+  if (stepnum % write_frequency == 0) {
+    write_this_step = true;
+  }
+
+  // Determine if we want to write to exodus on this time step
+  bool write_exodus_this_step = false;
+  if (stepnum % exodus_write_frequency == 0) {
+    write_exodus_this_step = true;
+  }
+
+  if (!is_incremental && nf2ff.save &&
+      this->useCurrentTimeForDFT(nf2ff_ports, current_time)) {
+    this->accumulateNF2FF(output_soln, current_time, deltat);
+  }
+  if (!is_incremental && lumped_port_parameters.save &&
+      this->useCurrentTimeForDFT(lumped_port_parameter_ports, current_time)) {
+    this->accumulateLumpedPortParameters(output_soln, current_time, deltat);
+  }
+
+  // Suppress exodus output during incremental (tangent) sweeps.
+  if (!is_incremental && write_exodus_this_step && current_time + 1.0e-100 >= exodus_record_start && current_time - 1.0e-100 <= exodus_record_stop) {
+    if (write_solution) {
+      this->writeSolution(output_soln, current_time);
     }
-    
-    // Write all other output if requested and within user-defined time window for output
-    if (!is_incremental && write_this_step && current_time + 1.0e-100 >= record_start && current_time - 1.0e-100 <= record_stop) {
-        
-        if (compute_error) {
-            this->computeError(current_soln, current_time);
-        }
-        if (compute_response || compute_objective) {
-            this->computeObjective(current_soln, current_time);
-        }
-        if (compute_flux_response) {
-            this->computeFluxResponse(current_soln, current_time);
-        }
-        if (compute_integrated_quantities) {
-            this->computeIntegratedQuantities(current_soln, current_time);
-        }
-        if (compute_weighted_norm) {
-            this->computeWeightedNorm(current_soln);
-        }
-        if (store_sensor_solution) {
-            this->computeSensorSolution(current_soln, current_time, deltat);
-        }
+  }
+
+  // Objective / error / response accumulators must not be perturbed by the tangent trajectory.
+  if (!is_incremental && write_this_step && current_time + 1.0e-100 >= record_start && current_time - 1.0e-100 <= record_stop) {
+
+    if (compute_error) {
+      this->computeError(output_soln, current_time);
     }
-    
-    // We only store the full forward state if running optimization, or if user requested it
-    if (save_solution) {
-        auto &target = is_incremental ? incr_soln : soln;
-        for (size_t set = 0; set < target.size(); ++set) {
-            target[set]->store(current_soln[set], current_time, 0);
-        }
+    if (compute_response || compute_objective) {
+      this->computeObjective(objective_soln, current_time);
     }
-    
-    if (!is_incremental && write_solution_to_file) {
-        linalg->writeStateToFile(current_soln, solution_storage_file, stepnum);
+    if (compute_flux_response) {
+      this->computeFluxResponse(output_soln, current_time);
     }
+    if (compute_integrated_quantities) {
+      this->computeIntegratedQuantities(output_soln, current_time);
+    }
+    if (compute_weighted_norm) {
+      this->computeWeightedNorm(output_soln);
+    }
+    if (store_sensor_solution) {
+      this->computeSensorSolution(output_soln, current_time, deltat);
+    }
+  }
+
+  // Route storage: forward sweep -> soln, incremental forward sweep -> incr_soln.
+  if (save_solution && !(is_incremental ? incr_soln_checkpointed : soln_checkpointed)) {
+    auto & target = is_incremental ? incr_soln : soln;
+    for (size_t set = 0; set < target.size(); ++set) {
+      target[set]->store(current_soln[set], current_time, 0);
+    }
+  }
+
+  if (!is_incremental && write_solution_to_file) {
+    linalg->writeStateToFile(current_soln, solution_storage_file, stepnum);
+  }
 }
 
 // ========================================================================================
