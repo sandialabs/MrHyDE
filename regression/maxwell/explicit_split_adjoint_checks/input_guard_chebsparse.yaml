@@ -1,0 +1,16 @@
+%YAML 1.1
+---
+# Guard deck: the Chebyshev mass inverse with an assembled mass and the sparse mass database; the run must stop at setup.
+ANONYMOUS:
+  Mesh input file: input_fwe_pec.yaml
+  Physics input file: input_fwe_pec.yaml
+  Discretization input file: input_fwe_pec.yaml
+  Parameters input file: input_fwe_pec.yaml
+  Functions input file: input_fwe_pec.yaml
+  Solver input file: input_fwe_pec.yaml
+  Analysis input file: input_fwe_pec.yaml
+  Postprocess input file: input_fwe_pec.yaml
+  Solver:
+    mass inverse: Chebyshev
+    matrix free: false
+...

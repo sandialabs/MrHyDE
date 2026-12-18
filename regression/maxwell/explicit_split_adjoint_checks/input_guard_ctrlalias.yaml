@@ -1,0 +1,22 @@
+%YAML 1.1
+---
+# Guard deck: the control current of eblock-0_0_5 through helper functions, so the explicit adjoint
+# does not take eblock-0_0_5 as a control block; the run must stop before its forward.
+ANONYMOUS:
+  Mesh input file: input_fwe_pec.yaml
+  Physics input file: input_fwe_pec.yaml
+  Discretization input file: input_fwe_pec.yaml
+  Parameters input file: input_fwe_pec.yaml
+  Functions input file: input_fwe_pec.yaml
+  Solver input file: input_fwe_pec.yaml
+  Analysis input file: input_fwe_pec.yaml
+  Postprocess input file: input_fwe_pec.yaml
+  Functions:
+    eblock-0_0_5:
+      current x: 'Jx'
+      current y: 'Jy'
+      current z: 'Jz'
+      Jx: 'curl(ctrl_current)[x]'
+      Jy: 'curl(ctrl_current)[y]'
+      Jz: 'curl(ctrl_current)[z]'
+...

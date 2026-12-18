@@ -6,67 +6,6 @@
  Questions? Contact Tim Wildey (tmwilde@sandia.gov) 
 ************************************************************************/
 
-namespace {
-  // Restores the flag when leaving scope (including if the solve throws), so the
-  // next forward/adjoint is not left stuck in incremental mode.
-  struct BoolFlagGuard {
-    bool & flag_;
-    BoolFlagGuard(bool & f) : flag_(f) { flag_ = true; }
-    ~BoolFlagGuard() { flag_ = false; }
-    BoolFlagGuard(const BoolFlagGuard &) = delete;
-    BoolFlagGuard & operator=(const BoolFlagGuard &) = delete;
-  };
-
-  // RAII: set a scalar param to 0 on entry and restore the value it had on exit (including throw),
-  // so a guard opened while the param is already 0 leaves it at 0. quiet: no "Updated Params" lines.
-  // With dynamic scalar params, getParam and setParam act on the slice of the current time index
-  // only; a guard held while the time index moves restores its saved value into the later slice.
-  // setParam changes paramvals only. sacadoizeParams copies them into the device views of every time
-  // slice, and updateDynamicParams copies the current slice into the view the assembly reads, so the
-  // new value takes effect at once, not only after the next time step selects its slice.
-  template<class ParamsPtr>
-  struct ScalarParamGuard {
-    ParamsPtr & params_;
-    string name_;
-    bool print_;
-    vector<ScalarT> saved_;
-    ScalarParamGuard(ParamsPtr & p, const string & name, const bool & quiet = false)
-      : params_(p), name_(name), print_(!quiet), saved_(p->getParam(name)) {
-      vector<ScalarT> off(saved_.size(), 0.0);
-      params_->setParam(off, name_, print_);
-      params_->sacadoizeParams(false);
-      params_->updateDynamicParams(params_->dynamic_timeindex);
-    }
-    ~ScalarParamGuard() {
-      params_->setParam(saved_, name_, print_);
-      params_->sacadoizeParams(false);
-      params_->updateDynamicParams(params_->dynamic_timeindex);
-    }
-    ScalarParamGuard(const ScalarParamGuard &) = delete;
-    ScalarParamGuard & operator=(const ScalarParamGuard &) = delete;
-  };
-
-  // True when a string value anywhere in plist names `name` as a whole identifier.
-  bool inputUsesName(const Teuchos::ParameterList & plist, const string & name) {
-    auto ident = [](char c) {
-      return (c>='a'&&c<='z') || (c>='A'&&c<='Z') || (c>='0'&&c<='9') || c=='_';
-    };
-    for (auto it = plist.begin(); it != plist.end(); ++it) {
-      if (plist.isSublist(it->first)) {
-        if (inputUsesName(plist.sublist(it->first), name)) return true;
-      }
-      else if (plist.entry(it).isType<string>()) {
-        const string & s = plist.entry(it).getValue<string>(nullptr);
-        for (size_t p = s.find(name); p != string::npos; p = s.find(name, p + 1)) {
-          const size_t q = p + name.size();
-          if ((p == 0 || !ident(s[p-1])) && (q == s.size() || !ident(s[q]))) return true;
-        }
-      }
-    }
-    return false;
-  }
-}
-
 // ========================================================================================
 /* given the parameters, solve the forward problem */
 // ========================================================================================
@@ -84,6 +23,12 @@ void SolverManager<Node>::forwardModel(ScalarT & objective) {
   params->sacadoizeParams(false);
   postproc->resetObjectives();
   postproc->resetSolutions();
+  forward_trajectory_released = false;
+  // Each hessVec records its tangent before reading it, so a new state sweep releases the last one.
+  Teuchos::RCP<TrajectoryStore<Node> > tangent = this->checkpointedTrajectory(true);
+  if (!tangent.is_null()) {
+    tangent->release();
+  }
   linalg->startSweep(is_adjoint);
   
   for (size_t set=0; set<setnames.size(); ++set) {
@@ -133,15 +78,6 @@ void SolverManager<Node>::adjointModel(MrHyDE_OptVector & gradient) {
   debugger->print("**** Starting SolverManager::adjointModel ...");
   
   Teuchos::TimeMonitor localtimer(*adjointtimer);
-
-  // Revolve checkpointing owns both the forward recomputation and the reverse
-  // sweep, so it replaces this whole routine rather than sitting inside it.
-  // The fully explicit adjoint (explicitSplitAdjoint) does its own checkpointing.
-  if (use_checkpointing && solver_type == "transient" && !fully_explicit) {
-    this->checkpointedAdjointModel(gradient);
-    debugger->print("**** Finished SolverManager::adjointModel");
-    return;
-  }
 
   // Multiple physics sets are only supported by the fully explicit transient adjoint (explicitSplitAdjoint)
   // All ranks must take the same branch, so the rank only guards the warning
@@ -199,8 +135,8 @@ void SolverManager<Node>::adjointModel(MrHyDE_OptVector & gradient) {
 // ========================================================================================
 // Tangent sweep (Heinkenschloss 2008, Alg. 4.1 step 3): solve c_y w = -c_u v
 // with zero IC. Control set to v; src_gate=0 zeroes the physical source so the
-// RHS is -c_u v. Writes w to incr_soln (stored runs only; with checkpointing the
-// second-order sweep recomputes w).
+// RHS is -c_u v. Writes w to incr_soln, or records it in the tangent
+// trajectory when the tangent is checkpointed.
 // ========================================================================================
 
 template<class Node>
@@ -234,35 +170,27 @@ void SolverManager<Node>::incrementalForwardModel(MrHyDE_OptVector & v) {
   ScalarParamGuard<decltype(params)> gate_guard(params, "src_gate");
   // Route record() to incr_soln so we do not overwrite the cached forward y.
   BoolFlagGuard incr_guard(postproc->is_incremental);
+  // A tangent step recomputed from a checkpoint must run with the trk_gate value this sweep runs with.
+  tangent_trk_gate = params->getParam("trk_gate");
+  this->releaseIdleForwardTrajectory();
 
   // store() appends; reset so a second hessVec does not grow the timeline.
   for (size_t set=0; set<postproc->incr_soln.size(); ++set) {
     postproc->incr_soln[set]->reset();
   }
 
-  // With implicit checkpointing, checkpointedAdjointModel recomputes the tangent states during the
-  // second-order sweep and sets up the zero initial state itself, so no tangent sweep is run here;
-  // it uses the control set to v above
-  bool implicit_checkpointed = (solver_type == "transient" && use_checkpointing && !fully_explicit);
+  // Tangent IC is zero even if the deck's forward IC is not.
+  vector<vector_RCP> w = this->setInitial();
+  for (size_t set=0; set<w.size(); ++set) {
+    w[set]->putScalar(0.0);
+  }
 
-  if (!implicit_checkpointed) {
-    // Tangent IC is zero even if the deck's forward IC is not.
-    vector<vector_RCP> w = this->setInitial();
-    for (size_t set=0; set<w.size(); ++set) {
-      w[set]->putScalar(0.0);
-    }
-
-    if (solver_type == "steady-state") {
-      this->steadySolver(w);
-    }
-    else if (solver_type == "transient") {
-      // With checkpointing, explicitSplitAdjoint recomputes the tangent states itself, so a sweep here
-      // would store nothing and compute nothing that is used
-      if (!(use_checkpointing && fully_explicit)) {
-        MrHyDE_OptVector dummy_gradient;
-        this->transientSolver(w, dummy_gradient, initial_time, final_time);
-      }
-    }
+  if (solver_type == "steady-state") {
+    this->steadySolver(w);
+  }
+  else if (solver_type == "transient") {
+    MrHyDE_OptVector dummy_gradient;
+    this->transientSolver(w, dummy_gradient, initial_time, final_time);
   }
   linalg->endSweep();
 
@@ -301,14 +229,6 @@ void SolverManager<Node>::incrementalAdjointModel(MrHyDE_OptVector & hessvec) {
       trk_guard = std::make_unique<ScalarParamGuard<decltype(params)>>(params, "trk_gate");
     }
 
-    // With checkpointing, explicitSplitAdjoint (fully explicit) or checkpointedAdjointModel (implicit)
-    // recomputes the tangent states, which need the tangent right-hand side of incrementalForwardModel:
-    // control v, physical source off
-    std::unique_ptr<ScalarParamGuard<decltype(params)>> src_guard;
-    if (use_checkpointing && solver_type == "transient") {
-      src_guard = std::make_unique<ScalarParamGuard<decltype(params)>>(params, "src_gate");
-    }
-
     params->sacadoizeParams(false);
     // Need J^T; do not reuse the tangent-sweep Jacobian.
     linalg->startSweep(is_adjoint);
@@ -339,14 +259,7 @@ void SolverManager<Node>::incrementalAdjointModel(MrHyDE_OptVector & hessvec) {
       }
     }
     else if (solver_type == "transient") {
-      if (use_checkpointing && !fully_explicit) {
-        // The second-order sweep reads only the tangent states w^k and w^{k-1}, as the stored-state
-        // branch of transientSolver does, so recomputing w from checkpoints is enough
-        this->checkpointedAdjointModel(hessvec, true);
-      }
-      else {
-        this->transientSolver(p, hessvec, initial_time, final_time);
-      }
+      this->transientSolver(p, hessvec, initial_time, final_time);
     }
     linalg->endSweep();
 

@@ -109,6 +109,11 @@ namespace ROL {
         solver->forwardModel(val);
 
       }
+      else if (solver->forwardTrajectoryReleased()) {
+        // the released trajectory was computed at the current parameters, so recompute it there
+        ScalarT val = 0.0;
+        solver->forwardModel(val);
+      }
       MrHyDE_OptVector sens = 
       Teuchos::dyn_cast<MrHyDE_OptVector >(const_cast<Vector<Real> &>(g));
       sens.zero();

@@ -16,6 +16,7 @@
 
 #include "trilinos.hpp"
 #include "Panzer_DOFManager.hpp"
+#include "Teuchos_LAPACK.hpp"
 
 #include "preferences.hpp"
 #include "groupMetaData.hpp"
@@ -935,6 +936,10 @@ public:
    * @return void
    */
   void applyMassMatrixFree(const size_t & set, const vector_RCP & x, vector_RCP & y);
+
+  // Extreme eigenvalues of D_e^-1 M_e for every element of this rank (set), read as the mass apply reads M_e;
+  // returns true if an element of the sparse mass database has two DOFs on one global DOF
+  bool getElementMassEigs(const size_t & set, vector<ScalarT> & elo, vector<ScalarT> & ehi);
   
   /**
    * @brief Build element-level or block-level volumetric data structures.
@@ -2256,6 +2261,7 @@ Teuchos::RCP<Teuchos::Time> group_timer = Teuchos::TimeMonitor::getNewCounter("M
 Teuchos::RCP<Teuchos::Time> wkset_timer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::AssemblyManager::createWorkset()"); // Workset creation timer
 Teuchos::RCP<Teuchos::Time> group_database_create_timer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::AssemblyManager::dataBase - assignment"); // Group database assignment timer
 Teuchos::RCP<Teuchos::Time> group_database_basis_timer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::AssemblyManager::dataBase - basis"); // Group basis-building timer
+Teuchos::RCP<Teuchos::Time> mass_eigs_timer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::AssemblyManager::getElementMassEigs()"); // Element mass eigenvalue bounds timer
 
 }; // Class: AssemblyManager
 

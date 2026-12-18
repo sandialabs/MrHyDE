@@ -7,13 +7,16 @@ import string
 import shutil
 sys.path.append("../../scripts")
 from mrhyde_test_support import *
+sys.path.append("../../../scripts/data_processing")
+from parse_log import trajectory_summaries
 
 # ==============================================================================
 # Parsing input
 
 desc = ''' Revolve checkpointed transient adjoint for the thermal problem.
        Checks that checkpointing gives the same gradient as storing the whole
-       trajectory, at the cost Algorithm 799 predicts, without storing it.
+       trajectory, at the cost Algorithm 799 predicts, without storing it,
+       and that it refuses a forward pass whose time step was cut.
        '''
 
 its = mrhyde_test_support(desc)
@@ -79,26 +82,25 @@ for budget in budgets:
               % (budget, i, error/scale))
         status += 1
 
-  # The schedule should cost exactly num_steps + p(num_steps, budget) forward
-  # solves, and should not leave the trajectory in full storage.
-  solves = None
-  stored = None
-  for line in open('ckpt%d.log' % budget):
-    if 'forward solves used' in line:
-      solves = int(line.split(':')[1].split()[0])
-    if 'states in full storage' in line:
-      stored = int(line.split(':')[1].split()[0])
-
-  expected = num_steps + min_extra_forward_steps(num_steps, budget)
-  if solves != expected:
-    print('  Failure: %d checkpoints cost %s solves, expected %d.'
-          % (budget, solves, expected))
+  # The forward sweep is the schedule's first sweep, so the reverse sweep re-solves
+  # p(num_steps, budget) - (num_steps - 1) steps and keeps nothing in full storage.
+  sweeps = trajectory_summaries(open('ckpt%d.log' % budget).read().splitlines())
+  expected = min_extra_forward_steps(num_steps, budget) - (num_steps - 1)
+  got = [(s['kind'], s['steps'], s['resolves'], s['predicted'], s['stored']) for s in sweeps]
+  if got != [('state', num_steps, expected, expected, 0)]:
+    print('  Failure: %d checkpoints: sweeps %s, expected one state sweep of %d steps, %d re-solves, none stored.'
+          % (budget, got, num_steps, expected))
     status += 1
 
-  if stored != 0:
-    print('  Failure: %d checkpoints left %s states in full storage, expected 0.'
-          % (budget, stored))
-    status += 1
+# ------------------------------
+# A cut forward step must stop the checkpointed adjoint on every rank.
+
+msg = 'checkpointed adjoints require a fixed time step (no time step cuts)'
+rc = run('mpiexec -n 4 ../../mrhyde input_guard_cut.yaml > ckpt_guard_cut.log 2>&1', 300)
+found = expect_error('ckpt_guard_cut.log', msg)
+if rc in (0, RUN_TIMEOUT) or not found:
+  print('  Failure: input_guard_cut.yaml exited with %d, message %s.' % (rc, 'found' if found else 'missing'))
+  status += 1
 
 if status == 0:
   its.call('rm -rf *.dat ckpt*.log')

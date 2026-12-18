@@ -349,9 +349,7 @@ void AnalysisManager::run(std::string &analysis_type) {
       solver_->recoverForwardStateFromFile(statefilebase);
     }
     else if (fwdrecovery == "checkpointing") {
-      // The checkpointed adjoint recomputes states from its own checkpoints, but
-      // the objective still has to be evaluated along the trajectory once, so run
-      // a forward pass.  Storage is off, so nothing is kept.
+      // This forward sweep places the checkpoints the adjoint sweep restarts from.
       this->forwardSolve();
     }
     else if (fwdrecovery == "recompute") {

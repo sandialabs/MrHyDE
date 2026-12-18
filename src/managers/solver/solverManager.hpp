@@ -18,7 +18,8 @@
 #include "parameterManager.hpp"
 #include "postprocessManager.hpp"
 #include "solutionStorage.hpp"
-#include "revolve.hpp"
+#include "trajectoryStore.hpp"
+#include "scopeGuards.hpp"
 #include "linearAlgebraInterface.hpp"
 #include "block_prec/CrsFilter.hpp"
 #include "param_riesz/ParamRieszConfig.hpp"
@@ -57,6 +58,33 @@ template<class Node>
 struct EdgeNullspaceOutputs {
   std::map<GO, std::vector<double> > * dof_coords = nullptr;                  // each DOF's lowest-sum periodic image
   typename RefMaxwellData<Node>::LA_CoordMultiVector * row_coords = nullptr;  // reached rows take their mean DOF coordinate
+};
+
+// Settings of the fully explicit E/B split, read once by SolverManager::setupExplicitSplit.
+struct ExplicitSplitConfig {
+  bool adjoint = false;           // a gradient or Hv runs explicitSplitAdjoint; eps, mu and control_block are set
+  ScalarT eps = 1.0, mu = 1.0;    // permittivity and permeability, one constant over all blocks
+  ScalarT mass_tol = 0.0;         // tolerance and iteration limit of the iterative mass solves
+  int mass_maxit = 0;
+  bool operator_check = false;    // 'Solver: explicit adjoint operator check'
+  bool curl_update = false;       // 'Solver: exact B update': B -= dt C_h E with the discrete curl C_h (applyExplicitCurl)
+  vector<bool> control_block;     // current x/y/z = curl(p)[x/y/z] on the block
+};
+
+// Mass inverse of one physics set in the explicit update (SolverManager::applyExplicitMassInverse), fixed at setup.
+struct ExplicitMassInverse {
+  enum class Mode { Lumped, MatrixFreePCG, PCG, L2, Chebyshev };   // L2: LinearAlgebraInterface::linearSolverL2
+  Mode mode = Mode::Lumped;
+  bool direct = false;            // the L2 solver is direct
+  ScalarT tol = 0.0;              // tolerance and iteration limit of the iterative modes
+  int maxit = 0;
+  ScalarT lo = 1.0, hi = 1.0;     // Chebyshev: bounds on eig(D^-1 M), D = diagMass, from the element masses
+  int degree = 1;                 // Chebyshev: degree of the residual polynomial (degree-1 mass applies)
+  ScalarT eps = 0.0;              // Chebyshev: relative error bound, max(1/T_k, 10 k u)
+  Teuchos::RCP<Teuchos::Time> timer;   // applyExplicitMassInverse on this set, every mode
+  bool exactlyLinear() const {
+    return mode == Mode::Lumped || mode == Mode::Chebyshev || (mode == Mode::L2 && direct) || tol <= 1.0e-12;
+  }
 };
 
 /**
@@ -103,6 +131,9 @@ public:
   /** @brief Completes solver setup after object construction */
   void completeSetup();
   
+  // True when the analysis type can call adjointModel or hessVec; reads the Analysis settings only.
+  bool adjointRequested() const;
+  
   /**
    * @brief Prepare structures for explicit mass matrix operations.
    */
@@ -113,6 +144,9 @@ public:
    * fixed-DOF flags used by matrixFreePCG, then call applyExplicitMassConstraints for each set.
    */
   void setupExplicitMassConstraints();
+  
+  // Fills explicit_cfg; with a gradient or Hv, throws once listing every input explicitSplitAdjoint cannot handle.
+  void setupExplicitSplit();
   
   /**
    * @brief Replace the fixed rows and columns of the assembled explicit mass of one set by the
@@ -149,6 +183,10 @@ public:
    */
   void setupDiscretizedParamMass();
   vector<bool> resolveParamRieszMetric();
+  // The deck key that sets the metric's blocks, quoted, for error messages.
+  string paramRieszBlocksKey() const;
+  // Throws when the explicit split adjoint's control or regularization acts outside the metric's blocks.
+  void checkExplicitControlBlocks() const;
   // P on the rows the metric reaches; when those are not every row, the control moves to them.
   // False when the analysis type never applies the metric, which is then not built.
   bool restrictParamMetric(matrix_RCP & P);
@@ -215,6 +253,8 @@ public:
   void buildAuxiliaryCurl(const size_t & set,
                           const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
                           const std::vector<Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > > & blockMaps);
+  // Discrete curl C_h of 'exact B update': owned B rows, overlapped E columns.
+  void buildExplicitCurl();
   // Build nodal coordinates, lumped nodal mass, and the edge coordinates.
   void buildAuxiliaryNodalData(const size_t & set,
                                const Teuchos::RCP<LinearSolverContext<Node> > & cntxt,
@@ -266,22 +306,6 @@ public:
   /** @brief Executes adjoint solve for gradient computation */
   void adjointModel(MrHyDE_OptVector & gradient);
 
-  /**
-   * @brief Transient adjoint using Revolve (Algorithm 799) checkpointing.
-   *
-   * Same gradient as adjointModel, but stores num_checkpoints states instead of
-   * the whole trajectory and recomputes the rest, so the result is exact rather
-   * than approximate.  Costs num_steps + minExtraForwardSteps forward solves.
-   *
-   * With incremental = true it is the second-order adjoint of a Hessian-vector
-   * product instead: the recomputed states are the tangent states w (zero initial
-   * state, control set to the direction v by incrementalForwardModel, src_gate held
-   * at 0 by the caller), and
-   * the reverse sweep adds into the Hessian-vector product.  The caller holds
-   * postproc->is_incremental_adjoint.
-   */
-  void checkpointedAdjointModel(MrHyDE_OptVector & gradient, const bool & incremental = false);
-  
   /** @brief Tangent sweep for hessVec (c_y w = -c_u v) */
   void incrementalForwardModel(MrHyDE_OptVector & v);
   
@@ -319,6 +343,28 @@ public:
                       vector<vector_RCP> & sol_prev,
                       const int & stepProg);
 
+  // Reads 'Solver: Trajectory checkpointing' (or the older Analysis keys) without inserting defaults
+  void parseTrajectoryCheckpointing();
+
+  // Rejects unsupported configurations and creates the trajectory stores
+  void setupTrajectoryCheckpointing();
+
+  // The state or tangent store when that kind is checkpointed, else null
+  Teuchos::RCP<TrajectoryStore<Node> > checkpointedTrajectory(const bool tangent);
+
+  // Releases the checkpointed state trajectory before a tangent forward sweep, which never reads it
+  void releaseIdleForwardTrajectory();
+  bool forwardTrajectoryReleased() const { return forward_trajectory_released; }
+
+  // Steps transientSolver's forward loop takes from start_time to end_time
+  int countTimeSteps(const ScalarT & start_time, const ScalarT & end_time);
+
+  // Recomputes forward states of the given kind inside a reverse sweep
+  TrajectoryStepper<vector<vector_RCP> > recomputeStepper(const bool tangent);
+
+  // One recomputed forward step: u holds the state [set] of step j-1 (time t_prev) on entry, of step j on exit.
+  void recomputeStep(vector<vector_RCP> & u, const int j, const ScalarT t_prev, const ScalarT dt);
+
   /** @brief Nonlinear solve for a specific stage */
   int nonlinearSolver(const size_t & set, const size_t & stage,
                       vector<vector_RCP> & sol,
@@ -345,14 +391,37 @@ public:
    */
   void explicitSplitAdjoint(MrHyDE_OptVector & gradient);
 
+  // State [set] and time of forward step n for explicitSplitAdjoint, called for n = N, ..., 1, once each. A stored state
+  // re-points u_n[set] at the stored vector; a checkpointed one is fetched from the trajectory and copied into u_n[set].
+  void explicitForwardState(const size_t n, vector<vector_RCP> & u_n, ScalarT & t_n,
+                            const Teuchos::RCP<TrajectoryStore<Node> > & trajectory, TrajectoryStepper<vector<vector_RCP> > & stepper);
+
+  // Prints the operator checks ('explicit adjoint operator check: true') explicitSplitAdjoint runs before the sweep of a gradient.
+  void checkExplicitAdjointOperators(const size_t numFwdSteps, vector_RCP & resE, vector_RCP & resB, vector_RCP & zero_B_over);
+
+  // Prints the tangent test of the gradient explicitSplitAdjoint has just computed (same switch, discretized control only).
+  void checkExplicitAdjointTangent(MrHyDE_OptVector & gradient, const size_t numFwdSteps,
+                                   vector_RCP & resE, vector_RCP & resB, vector_RCP & zero_B_over);
+
+  // Throws if, with src_gate = 0, a set's residual at zero state and control is not zero at the current stage (time t).
+  void checkExplicitSourceGate(const ScalarT & t, vector_RCP & zero_E_gate, vector_RCP & zero_B_over);
+
+  // Once per run: |r_B(E, B) + M_B C_h E| <= 1e-12 |r_B(E, B)| at a random (E, B), or throw.
+  void checkExplicitCurl();
+
+  // Once per run: PostprocessManager::checkExplicitForms and, for the adjoint, the control transpose; throws what they refuse.
+  void checkExplicitForms();
+
   /**
-   * @brief x = deltat*b(0)*P M_set^{-1} P rhs, with the same mass operator as explicitSolver;
+   * @brief x = deltat*b(stage)*P M_set^{-1} P rhs, with the mass inverse explicitMassInv[set];
    *        P zeroes the fixed (Dirichlet) DOFs.
    * @param[in] set Physics set index
    * @param[in,out] rhs Right-hand side (owned map; overwritten)
    * @param[out] x Result (owned map)
+   * @param[in] stage Stage of the weight b(stage)
+   * @return false, with x = 0, if P rhs is zero (never in Chebyshev mode)
    */
-  void applyExplicitMassInverse(const size_t & set, vector_RCP & rhs, vector_RCP & x);
+  bool applyExplicitMassInverse(const size_t & set, vector_RCP & rhs, vector_RCP & x, const size_t & stage = 0);
 
   /**
    * @brief Zero the owned fixed (Dirichlet) DOFs of a set (flags from setupExplicitMassConstraints).
@@ -386,11 +455,13 @@ public:
    */
   void explicitHalfStepB(vector_RCP & E_over, vector_RCP & B_over);
 
+  // du = -wt C_h E on the owned B rows from the overlapped E; M_B C_h = K^T makes it wt M_B^{-1} r_B(E).
+  void applyExplicitCurl(vector_RCP & E_over, vector_RCP & du, const ScalarT & wt);
+
   /**
    * @brief Start state of a forward sweep: strong Dirichlet values and, with the second-order
    *        E/B split, sol[1] replaced by a new vector holding B^0 after explicitHalfStepB.
-   *        transientSolver uses it for every forward sweep, and the checkpointed explicitSplitAdjoint
-   *        for the tangent sweep it recomputes. Needs current_time = start time.
+   *        transientSolver uses it for every forward sweep. Needs current_time = start time.
    * @param[in,out] sol Initial state [set] on input, the state the first step starts from on output
    */
   void setForwardStartState(vector<vector_RCP> & sol);
@@ -399,8 +470,9 @@ public:
    * @brief A coefficient (e.g. permittivity, permeability) as one numeric constant over all blocks
    *        (throws otherwise), as the explicit split adjoint and the E-only end terms of its objective need
    * @param[in] name Function name in the Functions list (default 1.0)
+   * @param[in,out] fail When given, a failure is appended to it as one line and 1 is returned instead of throwing
    */
-  ScalarT explicitSplitConstant(const string & name);
+  ScalarT explicitSplitConstant(const string & name, string * fail = nullptr);
 
   /** @brief Solve linearized state system */
   void stateSolve(vector<vector_RCP> &sol,const vector<vector_RCP> &forcing);
@@ -459,6 +531,9 @@ public:
    */
   void matrixFreePCG(const size_t & set, vector_RCP & b, vector_RCP & x, vector_RCP & Minv,
                      const ScalarT & tol, const int & maxiter);
+
+  void chebyshevMassInverse(const size_t & set, const ExplicitMassInverse & minv,
+                            const ScalarT & wt, vector_RCP & rhs, vector_RCP & x);
   
   void setForwardStates(vector<vector<vector_RCP> > & fwd_states);
   
@@ -530,13 +605,39 @@ public:
   bool use_meas_as_dbcs;         // Use measurements as Dirichlet conditions
   bool compute_fwd_sens;         // Whether forward sensitivities are computed
 
-  bool use_checkpointing;        // Use Revolve checkpointing for the transient adjoint
+  bool ckpt_enabled = false;     // 'Solver: Trajectory checkpointing' with a type other than none
+  TrajectorySettings ckpt_settings;
+  bool ckpt_gradient = false;    // checkpoint the state trajectory u
+  bool ckpt_hessian = false;     // checkpoint the tangent trajectory du of the exact hessVec
+  bool forward_trajectory_released = false;   // the checkpointed state trajectory was released for a tangent sweep
+  Teuchos::RCP<TrajectoryStore<Node> > state_store, tangent_store;
+  vector<vector<vector_RCP> > recompute_history;   // step history for takeForwardStep during a recompute
+
   bool explicit_gate_checked = false; // explicitSplitAdjoint has checked, at every step, that src_gate = 0 leaves no constant residual
-  int num_checkpoints;           // Checkpoint budget when use_checkpointing is true
-  int num_forward_solves;        // Forward solves used by the last checkpointed gradient
-  bool forward_step_cut = false; // True if the last forward sweep cut its time step
-  vector<vector_RCP> forward_start_state; // [set] copy of the state the last forward sweep started from (checkpointed explicit adjoint)
+  bool explicit_curl_checked = false; // checkExplicitCurl has run
+  ExplicitSplitConfig explicit_cfg;   // set by setupExplicitSplit when fully_explicit
   
+  // Sets is_adjoint = adjoint and the matching sweep kind for its lifetime. On exit, also on throw, restores those and the
+  // current_time, deltat, time indices, dynamic parameter index, incremental flags and averaged loss set it found.
+  struct SweepScope {
+    SweepScope(SolverManager<Node> & sm, const bool adjoint = false);
+    ~SweepScope();
+    SweepScope(const SweepScope &) = delete;
+    SweepScope & operator=(const SweepScope &) = delete;
+    SolverManager<Node> & sm_;
+    const bool adjoint_, is_adjoint_, is_incremental_, is_incremental_adjoint_;
+    const ScalarT current_time_, deltat_;
+    const int time_index_, time_step_, dynamic_index_, averaged_loss_set_;
+  };
+  // forward sweep state while recomputed steps run, set by the stepper's begin and cleared by its end
+  std::unique_ptr<SweepScope> recompute_scope;
+  // src_gate off while tangent states are recomputed
+  std::unique_ptr<ScalarParamGuard<Teuchos::RCP<ParameterManager<Node> > > > recompute_gate;
+  // trk_gate at the value the tangent forward ran with while tangent states are recomputed
+  std::unique_ptr<ScalarParamGuard<Teuchos::RCP<ParameterManager<Node> > > > recompute_trk_gate;
+  // trk_gate as the last tangent forward sweep ran (empty without a trk_gate parameter)
+  vector<ScalarT> tangent_trk_gate;
+
   vector<bool> scalarDirichletData;   // True if scalar Dirichlet values exist
   vector<bool> staticDirichletData;   // True if static Dirichlet data provided
   vector<bool> scalarInitialData;     // True if scalar initial conditions exist
@@ -550,6 +651,7 @@ public:
   bool use_param_mass;           // Use parameter mass matrix
   bool src_gate_used = false;    // An input expression uses src_gate; checked on the first tangent sweep
   ParamRieszConfig param_riesz;  // metric config; see param_riesz/ParamRieszConfig.hpp
+  vector<bool> param_riesz_blocks; // blocks the metric integrates over, from resolveParamRieszMetric
   bool print_mass;           // print mass matrix and lumped mass
   
   bool averaged_loss = false;       // semi-implicit (averaged) loss term on one set
@@ -567,6 +669,9 @@ public:
   vector<matrix_RCP> explicitMass;                     // Explicit mass matrices
   vector<Kokkos::View<bool*,LA_device> > explicitFixedDOF; // Fixed DOF flags on the owned map per set
   vector<GO> explicitNumFixedDOF;                          // Global number of fixed DOFs per set
+  vector<ExplicitMassInverse> explicitMassInv;             // Mass inverse per set, set by setupExplicitSplit
+  vector<vector<vector_RCP> > explicitChebWork;            // Chebyshev workspace per set: d, q, then their overlapped copies
+  matrix_RCP explicitCurl;                                 // C_h of 'exact B update', set by buildExplicitCurl
   
   Teuchos::RCP<LA_MultiVector> diagParamMass; // Diagonal mass for parameters
   matrix_RCP paramMass;                      // Parameter mass matrix
@@ -610,6 +715,10 @@ public:
   Teuchos::TimeMonitor::getNewCounter("MrHyDE::SolverManager::nonlinearSolver()"); // Timer for nonlinear solver
   Teuchos::RCP<Teuchos::Time> explicitsolvertimer =
   Teuchos::TimeMonitor::getNewCounter("MrHyDE::SolverManager::explicitSolver()"); // Timer for explicit solves
+  Teuchos::RCP<Teuchos::Time> explicitcurltimer =
+  Teuchos::TimeMonitor::getNewCounter("MrHyDE::SolverManager::applyExplicitCurl()"); // Timer for the exact B update
+  Teuchos::RCP<Teuchos::Time> explicitcurlbuildtimer =
+  Teuchos::TimeMonitor::getNewCounter("MrHyDE::SolverManager::buildExplicitCurl()"); // Timer for building C_h
   
   Teuchos::RCP<Teuchos::Time> initsettimer =
   Teuchos::TimeMonitor::getNewCounter("MrHyDE::SolverManager::setInitial()"); // Timer for initial condition setup

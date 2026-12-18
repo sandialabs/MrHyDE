@@ -1,0 +1,20 @@
+%YAML 1.1
+---
+# The EM energy written as two helper functions at the top level of Functions.
+ANONYMOUS:
+  Mesh input file: input_fwe_pec.yaml
+  Physics input file: input_fwe_pec.yaml
+  Discretization input file: input_fwe_pec.yaml
+  Parameters input file: input_fwe_pec.yaml
+  Functions input file: input_fwe_pec.yaml
+  Solver input file: input_fwe_pec.yaml
+  Analysis input file: input_fwe_pec.yaml
+  Postprocess input file: input_fwe_pec.yaml
+  Functions:
+    eE: '0.5*permittivity*(E[x]*E[x]+E[y]*E[y]+E[z]*E[z])'
+    eB: '0.5/permeability*(B[x]*B[x]+B[y]*B[y]+B[z]*B[z])'
+  Postprocess:
+    Objective functions:
+      EM Energy:
+        function: 'eE + eB'
+...

@@ -245,7 +245,7 @@ void ParameterManager<Node>::toControl(const LA_MultiVector & full, LA_MultiVect
   off.normInf(nrm());
   TEUCHOS_TEST_FOR_EXCEPTION(*std::max_element(nrm.begin(), nrm.end()) > 0.0, std::runtime_error,
     "the control acts outside the Riesz map's blocks; list every block where it acts in "
-    "'Solver: Parameter Riesz map: blocks'.");
+    << control_blocks_key << ".");
   LA_MultiVector part(control_map, full.getNumVectors(), false);
   part.doImport(full, *to_control, Tpetra::INSERT);
   ctrl.update(1.0, part, 1.0);

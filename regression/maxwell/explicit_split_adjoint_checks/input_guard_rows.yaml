@@ -1,0 +1,21 @@
+%YAML 1.1
+---
+# Guard deck: a regularizer Riesz map, whose blocks (those of RegObj) leave out the control block
+# eblock-0_0_5; the run must stop at setup.
+ANONYMOUS:
+  Mesh input file: input_fwe_pec.yaml
+  Physics input file: input_fwe_pec.yaml
+  Discretization input file: input_fwe_pec.yaml
+  Parameters input file: input_fwe_pec.yaml
+  Functions input file: input_fwe_pec.yaml
+  Solver input file: input_fwe_pec.yaml
+  Analysis input file: input_fwe_pec.yaml
+  Postprocess input file: input_fwe_pec.yaml
+  Solver:
+    Parameter Riesz map:
+      type: regularizer
+  Postprocess:
+    Objective functions:
+      RegObj:
+        blocks: 'eblock-0_0_3'
+...

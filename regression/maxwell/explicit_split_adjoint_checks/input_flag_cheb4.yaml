@@ -1,0 +1,17 @@
+%YAML 1.1
+---
+# Second-order split with a degree-4 Chebyshev mass inverse and the Gauss E mass, so the fixed-DOF mask acts inside the recurrence.
+ANONYMOUS:
+  Mesh input file: input_flag.yaml
+  Physics input file: input_flag.yaml
+  Discretization input file: input_flag.yaml
+  Parameters input file: input_flag.yaml
+  Functions input file: input_flag.yaml
+  Solver input file: input_flag.yaml
+  Analysis input file: input_flag.yaml
+  Postprocess input file: input_flag.yaml
+  Solver:
+    mass inverse: Chebyshev
+    Chebyshev degree: 4
+    use sparsifying mass quadrature: false
+...

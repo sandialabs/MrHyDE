@@ -23,6 +23,13 @@
 
 namespace MrHyDE {
 
+struct FunctionInputs {
+  std::vector<std::string> leaves;  // every input but constants, in reading order
+  std::vector<int> degree;          // per set, -1 unless polynomial in it with coefficients in x, y, z and the other sets
+  bool cross = false;               // a product of two sets
+  std::string nonpoly;              // first operator that makes a set not polynomial
+};
+
 /** \class FunctionManager
  *  \brief Provides functionality that allows users or physics modules to define arbitrary
  *         functions without modifying the code.
@@ -169,6 +176,10 @@ public:
   // True if fname reads a field whose name contains one of names, directly or through the functions it calls.
   bool readsAny(const std::string & fname, const std::string & location, const std::vector<std::string> & names);
 
+  // Leaves, degree in each set and first non-polynomial operator of a function, following references
+  FunctionInputs inputs(const std::string & fname, const std::string & location,
+                        const std::vector<std::vector<std::string> > & sets);
+
   // ========================================================================================
   // Public data members
   // ========================================================================================
@@ -192,6 +203,10 @@ private:
   Teuchos::RCP<Interpreter<EvalT> > interpreter_; ///< Interpreter for expression parsing and evaluation.
 
   bool readsAny(const size_t & findex, const size_t & tindex, const std::vector<std::string> & names);
+
+  void inputs(const size_t & findex, const size_t & tindex, const size_t & bindex,
+              const std::vector<std::vector<std::string> > & sets, FunctionInputs & out,
+              std::vector<int> & degree, bool & cross, bool & foreign);
 };
 
 } // namespace MrHyDE

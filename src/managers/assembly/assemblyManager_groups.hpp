@@ -610,6 +610,24 @@ void AssemblyManager<Node>::allocateGroupStorage() {
     keepnodes = true;
   }
   
+  if (settings->sublist("Solver").get<bool>("use basis database",false) &&
+      settings->sublist("Solver").get<bool>("use mass database",false) &&
+      settings->sublist("Solver").get<bool>("use sparsifying mass quadrature",false)) {
+    for (size_t block=0; block<blocknames.size(); ++block) {
+      topo_RCP topo = mesh->getCellTopology(blocknames[block]);
+      bool edge = false;
+      for (size_t set=0; set<physics->types.size(); ++set) {
+        for (const string & type : physics->types[set][block]) {
+          edge = edge || type.substr(0,5) == "HCURL";
+        }
+      }
+      TEUCHOS_TEST_FOR_EXCEPTION(edge && topo->getBaseKey() != shards::Hexahedron<8>::key, std::runtime_error,
+                                 "Error: 'Solver: use sparsifying mass quadrature: true' needs hexahedral elements in 3D "
+                                 "(it integrates the mass with a tensor Gauss-Lobatto rule), but block " + blocknames[block] +
+                                 " has " + topo->getName() + " elements; set it to false.");
+    }
+  }
+  
   for (size_t block=0; block<groups.size(); ++block) {
     if (groupData[block]->use_basis_database) {
       this->buildDatabase(block);

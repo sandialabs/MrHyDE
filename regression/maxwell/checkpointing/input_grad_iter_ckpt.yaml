@@ -1,0 +1,29 @@
+%YAML 1.1
+---
+ANONYMOUS:
+  Mesh input file: input_grad.yaml
+  Physics input file: input_grad.yaml
+  Discretization input file: input_grad.yaml
+  Parameters input file: input_grad.yaml
+  Functions input file: input_grad.yaml
+  Solver input file: input_grad.yaml
+  Analysis input file: input_grad.yaml
+  Postprocess input file: input_grad.yaml
+  Solver:
+    use direct solver: false
+    linear TOL: 1.0e-10
+    max linear iters: 1000
+    Belos solver: 'Block GMRES'
+    Belos implicit residual scaling: Norm of Initial Residual
+    preconditioner type: Ifpack2
+    preconditioner variant: RILUK
+    Preconditioner Settings:
+      "fact: iluk level-of-fill": 1
+    Trajectory checkpointing:
+      type: revolve
+      number of checkpoints: 2
+      apply to: gradient
+      report: true
+  Analysis:
+    gradient storage file: grad_iter_ckpt
+...
