@@ -605,7 +605,9 @@ void SolverManager<Node>::checkExplicitCurl() {
   TEUCHOS_TEST_FOR_EXCEPTION(!(rel <= 1.0e-12), std::runtime_error,
     "Error: 'Solver: exact B update' needs M_B C_h E = -r_B(E, B), but at a random (E, B) |r_B + M_B C_h E| / |r_B| = " +
     val.str() + " > 1e-12: the B residual is not (dB/dt + curl E, V), or the B mass is not its consistent mass with "
-    "unit 'Mass weights' (with 'sparse mass format: true', entries below 'sparse mass TOL' are dropped from it).");
+    "unit 'Mass weights' (with 'sparse mass format: true', entries below 'sparse mass TOL' times the largest entry are "
+    "dropped from it, and on non-rectangular hexes they are not zero: lower 'sparse mass TOL' or set 'sparse mass "
+    "format: false').");
 }
 
 // ========================================================================================

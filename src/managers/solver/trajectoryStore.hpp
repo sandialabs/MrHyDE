@@ -306,7 +306,10 @@ namespace MrHyDE {
       const bool owned = owned_;
       auto make = [this, owned]() { return this->take(owned ? owned_maps_ : overlapped_maps_); };
       auto make_work = [this]() { return this->take(overlapped_maps_); };
-      auto copy = [this](State & dst, const State & src) {
+      auto copy = [this, owned](State & dst, const State & src) {
+        if (owned && this->onMaps(dst, owned_maps_) && this->onMaps(src, overlapped_maps_)) {
+          this->requireOwnedImport(src, "a RAM checkpoint");
+        }
         for (size_t set=0; set<dst.size(); ++set) {
           this->transfer(set, dst[set], src[set]);
         }
@@ -409,6 +412,14 @@ namespace MrHyDE {
       return all == 1;
     }
 
+    // Collective: throws on every rank when owned storage would not restore u, which begin could test on u_0 only.
+    void requireOwnedImport(const State & u, const string & where) const {
+      TEUCHOS_TEST_FOR_EXCEPTION(!this->ownedImportIsExact(u), std::runtime_error,
+        "Error: Solver: Trajectory checkpointing: a step of the " + kind_ + " trajectory stored in " + where
+        + " has ghost rows that differ from their owners, and only the owned rows are kept; owned storage was chosen"
+        " from u_0, which had none.");
+    }
+
     std::uint64_t heldBytes() const {
       if (traj_.is_null()) {
         return 0;
@@ -467,6 +478,7 @@ namespace MrHyDE {
 
     void diskWrite(const int slot, const State & u) {
       if (owned_) {
+        this->requireOwnedImport(u, "disk slot " + std::to_string(slot));
         this->gather(0, staging_, u[0]);
       }
       const vector_RCP & from = owned_ ? staging_ : u[0];

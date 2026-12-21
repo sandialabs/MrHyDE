@@ -49,6 +49,8 @@ CKPT_BLOCK = ('    Trajectory checkpointing:\n      type: revolve\n      number 
 # the variants are written here, so their input-file lines must point at ../checkpointing
 IMPORTS = [('%s input file: input_grad.yaml' % k, '%s input file: %sinput_grad.yaml' % (k, SRC))
            for k in ('Mesh', 'Physics', 'Discretization', 'Parameters', 'Functions', 'Solver', 'Analysis', 'Postprocess')]
+OLDER_KEYS = ("'type' replaces 'Analysis: forward state recovery type: checkpointing' and "
+              "'Analysis: number of checkpoints'")
 
 if os.path.exists(NOT_A_DIR):
   os.remove(NOT_A_DIR)
@@ -84,6 +86,12 @@ guards = [
    "'apply to: hessian' does not support an active scalar parameter with 'dynamic: true'"),
   ('scalar_value', [(CKPT_BLOCK, '    Trajectory checkpointing: revolve\n')],
    "'Solver: Trajectory checkpointing' must be a sublist"),
+  ('older_spelling', [('type: revolve', 'type: none'), ('      number of checkpoints: 2\n', ''),
+                      ('  Analysis:\n', '  Analysis:\n    forward state recovery type: checkpointing\n'
+                                        '    number of checkpoints: 3\n')], OLDER_KEYS),
+  ('older_switch', [('      number of checkpoints: 2\n', ''),
+                    ('  Analysis:\n', '  Analysis:\n    forward state recovery type: checkpointing\n')], OLDER_KEYS),
+  ('older_count', [('  Analysis:\n', '  Analysis:\n    number of checkpoints: 3\n')], OLDER_KEYS),
   ('no_disk_directory', [('type: revolve', 'type: two-level')], "type two-level needs 'disk directory'"),
   ('unwritable_directory', [('      apply to: gradient\n',
                              '      apply to: gradient\n      disk directory: %s/sub\n' % NOT_A_DIR)],

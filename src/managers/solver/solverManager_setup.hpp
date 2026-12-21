@@ -1528,7 +1528,8 @@ void SolverManager<Node>::setupExplicitSplit() {
       explicit_cfg.control_block = curlControlBlocks(settings->sublist("Functions"), blocknames, pname, &fail);
       const vector<bool> & ctrl = explicit_cfg.control_block;
       if (std::find(ctrl.begin(), ctrl.end(), true) == ctrl.end() && fail.size() == nfail) {
-        fail += "\n  'current x/y/z' = curl(" + pname + ")[x/y/z] on at least one block";
+        fail += "\n  'current x/y/z' = curl(" + pname + ")[x/y/z] written in 'current x/y/z' itself on every control "
+                "block, but no block's 'current x/y/z' names " + pname;
       }
     }
     if (params->num_active_params > 0) {
