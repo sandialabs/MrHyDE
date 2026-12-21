@@ -133,6 +133,27 @@ int main(int argc, char ** argv) {
                       && among(*mixed, overlapped[0], over), rank, "a store on owned slots took "
                       + std::to_string(kept) + " of the " + std::to_string(over.size())
                       + " overlapped slots in the pool, as work vectors, and freed the rest");
+
+    // u_0 = 0 takes owned slots, so a later state whose ghost row differs from its owner must be refused when stored.
+    Store state3("state", true, settings, comm, owned, overlapped, importers, true, Teuchos::null);
+    Store::State y(1, Teuchos::rcp(new MV(overlapped[0], 1)));
+    std::string refused;
+    try {
+      state3.begin(10, y);
+      for (int k = 0; k <= 10; ++k) {
+        y[0]->putScalar(1.0*k);
+        if (np > 1 && k > 0) {
+          auto view = y[0]->getLocalViewHost(Tpetra::Access::ReadWrite);
+          view(n, 0) = 0.5;
+        }
+        state3.record(k, y, 0.1*k, 0.1);
+      }
+    }
+    catch (const std::runtime_error & e) {
+      refused = e.what();
+    }
+    failures += check(np < 2 || refused.find("has ghost rows that differ from their owners") != std::string::npos,
+                      rank, "a later state whose ghost row differs from its owner is refused on owned slots");
   }
   return failures == 0 ? 0 : 1;
 }
