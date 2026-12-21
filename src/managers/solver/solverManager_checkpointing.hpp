@@ -24,9 +24,11 @@ void SolverManager<Node>::parseTrajectoryCheckpointing() {
 
   // Older spelling: 'Analysis: forward state recovery type: checkpointing' checkpoints the state and the tangent.
   bool older = false;
+  bool older_count_set = false;
   long long older_count = 10;
   if (settings->isSublist("Analysis")) {
     const Teuchos::ParameterList & apl = settings->sublist("Analysis");
+    older_count_set = apl.isParameter("number of checkpoints");
     if (apl.isType<string>("forward state recovery type") &&
         apl.get<string>("forward state recovery type") == "checkpointing") {
       older = true;
@@ -60,6 +62,9 @@ void SolverManager<Node>::parseTrajectoryCheckpointing() {
 
     // Without 'type' the sublist only adds settings to the older spelling.
     if (pl.isParameter("type")) {
+      TEUCHOS_TEST_FOR_EXCEPTION(older || older_count_set, std::runtime_error,
+        where + "'type' replaces 'Analysis: forward state recovery type: checkpointing' and"
+        " 'Analysis: number of checkpoints'; remove them and give any count in this sublist.");
       TEUCHOS_TEST_FOR_EXCEPTION(!pl.isType<string>("type"), std::runtime_error,
         where + "'type' must be one of none, revolve, disk, two-level, auto.");
       ts.type = checkpointTypeFromName(pl.get<string>("type"));
