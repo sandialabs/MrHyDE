@@ -26,7 +26,7 @@ ScheduleStats runSchedule(const int & num_steps, const int & num_checkpoints) {
     Revolve r(num_steps, num_checkpoints);
     int guard = 0;
 
-    // Mirror what solverManager_checkpointing.hpp does with the schedule: keep the
+    // Mirror what twoLevelSchedule.hpp does with the schedule: keep the
     // carried state's step number and the contents of each storage slot, indexing
     // by getNumCheckpointsStored()-1 exactly as the driver does.  Without this the
     // test would pass on a next() that got every count right but handed the driver

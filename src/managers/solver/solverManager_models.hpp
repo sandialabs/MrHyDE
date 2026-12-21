@@ -6,59 +6,6 @@
  Questions? Contact Tim Wildey (tmwilde@sandia.gov) 
 ************************************************************************/
 
-namespace {
-  // Restores the flag when leaving scope (including if the solve throws), so the
-  // next forward/adjoint is not left stuck in incremental mode.
-  struct BoolFlagGuard {
-    bool & flag_;
-    BoolFlagGuard(bool & f) : flag_(f) { flag_ = true; }
-    ~BoolFlagGuard() { flag_ = false; }
-    BoolFlagGuard(const BoolFlagGuard &) = delete;
-    BoolFlagGuard & operator=(const BoolFlagGuard &) = delete;
-  };
-
-  // RAII: set scalar param to 0 on entry, 1 on exit (including throw).
-  // sacadoizeParams pushes paramvals into the workset View; setParam alone does not.
-  template<class ParamsPtr>
-  struct ScalarParamGuard {
-    ParamsPtr & params_;
-    string name_;
-    ScalarParamGuard(ParamsPtr & p, const string & name)
-      : params_(p), name_(name) {
-      vector<ScalarT> off = {0.0};
-      params_->setParam(off, name_);
-      params_->sacadoizeParams(false);
-    }
-    ~ScalarParamGuard() {
-      vector<ScalarT> on = {1.0};
-      params_->setParam(on, name_);
-      params_->sacadoizeParams(false);
-    }
-    ScalarParamGuard(const ScalarParamGuard &) = delete;
-    ScalarParamGuard & operator=(const ScalarParamGuard &) = delete;
-  };
-
-  // True when a string value anywhere in plist names `name` as a whole identifier.
-  bool inputUsesName(const Teuchos::ParameterList & plist, const string & name) {
-    auto ident = [](char c) {
-      return (c>='a'&&c<='z') || (c>='A'&&c<='Z') || (c>='0'&&c<='9') || c=='_';
-    };
-    for (auto it = plist.begin(); it != plist.end(); ++it) {
-      if (plist.isSublist(it->first)) {
-        if (inputUsesName(plist.sublist(it->first), name)) return true;
-      }
-      else if (plist.entry(it).isType<string>()) {
-        const string & s = plist.entry(it).getValue<string>(nullptr);
-        for (size_t p = s.find(name); p != string::npos; p = s.find(name, p + 1)) {
-          const size_t q = p + name.size();
-          if ((p == 0 || !ident(s[p-1])) && (q == s.size() || !ident(s[q]))) return true;
-        }
-      }
-    }
-    return false;
-  }
-}
-
 // ========================================================================================
 /* given the parameters, solve the forward problem */
 // ========================================================================================
@@ -76,6 +23,12 @@ void SolverManager<Node>::forwardModel(ScalarT & objective) {
   params->sacadoizeParams(false);
   postproc->resetObjectives();
   postproc->resetSolutions();
+  forward_trajectory_released = false;
+  // Each hessVec records its tangent before reading it, so a new state sweep releases the last one.
+  Teuchos::RCP<TrajectoryStore<Node> > tangent = this->checkpointedTrajectory(true);
+  if (!tangent.is_null()) {
+    tangent->release();
+  }
   linalg->startSweep(is_adjoint);
   
   for (size_t set=0; set<setnames.size(); ++set) {
@@ -125,17 +78,14 @@ void SolverManager<Node>::adjointModel(MrHyDE_OptVector & gradient) {
   debugger->print("**** Starting SolverManager::adjointModel ...");
   
   Teuchos::TimeMonitor localtimer(*adjointtimer);
-  
-  // Revolve checkpointing owns both the forward recomputation and the reverse
-  // sweep, so it replaces this whole routine rather than sitting inside it.
-  if (use_checkpointing && solver_type == "transient") {
-    this->checkpointedAdjointModel(gradient);
-    debugger->print("**** Finished SolverManager::adjointModel");
-    return;
-  }
 
-  if (setnames.size()>1 && Comm->getRank() == 0) {
-    cout << "MrHyDE WARNING: Adjoints are not yet implemented for multiple physics sets." << endl;
+  // Multiple physics sets are only supported by the fully explicit transient adjoint (explicitSplitAdjoint)
+  // All ranks must take the same branch, so the rank only guards the warning
+  bool multiset_ok = (fully_explicit && solver_type == "transient");
+  if (setnames.size()>1 && !multiset_ok) {
+    if (Comm->getRank() == 0) {
+      cout << "MrHyDE WARNING: Adjoints are not yet implemented for multiple physics sets." << endl;
+    }
   }
   else {
 
@@ -145,7 +95,7 @@ void SolverManager<Node>::adjointModel(MrHyDE_OptVector & gradient) {
     linalg->resetAllJacobian();
 
     linalg->startSweep(is_adjoint);
-    
+
     vector<vector_RCP> phi = setInitial();
     
     if (solver_type == "steady-state") {
@@ -185,7 +135,8 @@ void SolverManager<Node>::adjointModel(MrHyDE_OptVector & gradient) {
 // ========================================================================================
 // Tangent sweep (Heinkenschloss 2008, Alg. 4.1 step 3): solve c_y w = -c_u v
 // with zero IC. Control set to v; src_gate=0 zeroes the physical source so the
-// RHS is -c_u v. Writes w to incr_soln.
+// RHS is -c_u v. Writes w to incr_soln, or records it in the tangent
+// trajectory when the tangent is checkpointed.
 // ========================================================================================
 
 template<class Node>
@@ -219,6 +170,9 @@ void SolverManager<Node>::incrementalForwardModel(MrHyDE_OptVector & v) {
   ScalarParamGuard<decltype(params)> gate_guard(params, "src_gate");
   // Route record() to incr_soln so we do not overwrite the cached forward y.
   BoolFlagGuard incr_guard(postproc->is_incremental);
+  // A tangent step recomputed from a checkpoint must run with the trk_gate value this sweep runs with.
+  tangent_trk_gate = params->getParam("trk_gate");
+  this->releaseIdleForwardTrajectory();
 
   // store() appends; reset so a second hessVec does not grow the timeline.
   for (size_t set=0; set<postproc->incr_soln.size(); ++set) {
@@ -256,8 +210,13 @@ void SolverManager<Node>::incrementalAdjointModel(MrHyDE_OptVector & hessvec) {
 
   Teuchos::TimeMonitor localtimer(*adjointtimer);
 
-  if (setnames.size()>1 && Comm->getRank() == 0) {
-    cout << "MrHyDE WARNING: Adjoints are not yet implemented for multiple physics sets." << endl;
+  // Multiple physics sets are only supported by the fully explicit transient adjoint (explicitSplitAdjoint)
+  // All ranks must take the same branch, so the rank only guards the warning
+  bool multiset_ok = (fully_explicit && solver_type == "transient");
+  if (setnames.size()>1 && !multiset_ok) {
+    if (Comm->getRank() == 0) {
+      cout << "MrHyDE WARNING: Adjoints are not yet implemented for multiple physics sets." << endl;
+    }
   }
   else {
 

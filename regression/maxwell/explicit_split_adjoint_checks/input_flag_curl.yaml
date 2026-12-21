@@ -1,0 +1,15 @@
+%YAML 1.1
+---
+# Second-order split with 'exact B update: true': the initial half step on B also uses the discrete curl.
+ANONYMOUS:
+  Mesh input file: input_flag.yaml
+  Physics input file: input_flag.yaml
+  Discretization input file: input_flag.yaml
+  Parameters input file: input_flag.yaml
+  Functions input file: input_flag.yaml
+  Solver input file: input_flag.yaml
+  Analysis input file: input_flag.yaml
+  Postprocess input file: input_flag.yaml
+  Solver:
+    exact B update: true
+...

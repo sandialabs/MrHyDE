@@ -216,6 +216,8 @@ public:
   
   void startSweep(const bool adjoint);
   
+  void setSweepKind(const bool adjoint);
+  
   void endSweep();
 
   /**

@@ -1,0 +1,32 @@
+%YAML 1.1
+---
+# A forward run of the second-order split with the EM energy as an E part and a B part objective.
+# Only the E part takes the second-order end terms, so J must match the single-objective forward run.
+ANONYMOUS:
+  Mesh input file: input_flag.yaml
+  Physics input file: input_flag.yaml
+  Discretization input file: input_flag.yaml
+  Parameters input file: input_flag.yaml
+  Functions input file: input_flag.yaml
+  Solver input file: input_flag.yaml
+  Analysis input file: input_flag.yaml
+  Postprocess input file: input_flag.yaml
+  Analysis:
+    analysis type: forward
+  Postprocess:
+    write objective to file: true
+    objective storage file: obj_flag_fwd_split
+    Objective functions:
+      EM Energy:
+        weight: 0.0
+      E part:
+        type: integrated control
+        function: '0.5*permittivity*(E[x]*E[x]+E[y]*E[y]+E[z]*E[z])'
+        weight: 1.0e13
+        blocks: 'eblock-0_0_0 eblock-0_0_1 eblock-0_0_2 eblock-0_0_6 eblock-0_0_7 eblock-0_0_8'
+      B part:
+        type: integrated control
+        function: '0.5/permeability*(B[x]*B[x]+B[y]*B[y]+B[z]*B[z])'
+        weight: 1.0e13
+        blocks: 'eblock-0_0_0 eblock-0_0_1 eblock-0_0_2 eblock-0_0_6 eblock-0_0_7 eblock-0_0_8'
+...

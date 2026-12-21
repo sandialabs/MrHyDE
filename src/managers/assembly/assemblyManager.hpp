@@ -16,6 +16,7 @@
 
 #include "trilinos.hpp"
 #include "Panzer_DOFManager.hpp"
+#include "Teuchos_LAPACK.hpp"
 
 #include "preferences.hpp"
 #include "groupMetaData.hpp"
@@ -193,14 +194,31 @@ public:
                        const bool use_unit_weights = false, const bool store_element_mass = true);
 
   /**
+   * @brief Store per-element weights so the mass of variable var on set becomes
+   * M + scale*M_c, where M_c is the mass weighted by the element average of the
+   * "averaged loss coefficient" function.
+   *
+   * Each element mass block M_e of var (weighted by its mass weight mwt) is multiplied by
+   * 1 + scale*cbar_e/mwt in getWeightedMass() and applyMassMatrixFree(), which adds exactly
+   * scale*cbar_e*M_e/mwt: the unit-weight element mass (the full block, not only its diagonal).
+   * cbar_e is evaluated once, so the coefficient must not depend on time or parameters.
+   *
+   * @param set      Index of the physics set.
+   * @param var      Name of the variable the loss term acts on.
+   * @param scale    Scaling (dt/2 for a time-averaged loss).
+   */
+  void setAveragedLossWeights(const size_t & set, const string & var, const ScalarT & scale);
+
+  /**
    * @brief Compute the parameter mass matrix and its diagonal.
    *
    * @param mass Reference-counted pointer to the parameter mass matrix.
    * @param massdiag Reference-counted pointer to the vector storing the diagonal of the mass matrix.
+   * @param compute_matrix Whether to fill mass; independent of how the state mass is assembled.
    */
   void getParamMass(matrix_RCP & mass, vector_RCP & massdiag,
                     const ScalarT & l2_weight, const ScalarT & seminorm_weight,
-                    const vector<bool> & include_block);
+                    const vector<bool> & include_block, const bool compute_matrix);
   
   /**
    * @brief Compute the weight vector for a given set.
@@ -918,6 +936,10 @@ public:
    * @return void
    */
   void applyMassMatrixFree(const size_t & set, const vector_RCP & x, vector_RCP & y);
+
+  // Extreme eigenvalues of D_e^-1 M_e for every element of this rank (set), read as the mass apply reads M_e;
+  // returns true if an element of the sparse mass database has two DOFs on one global DOF
+  bool getElementMassEigs(const size_t & set, vector<ScalarT> & elo, vector<ScalarT> & ehi);
   
   /**
    * @brief Build element-level or block-level volumetric data structures.
@@ -2212,6 +2234,10 @@ std::vector<vector<vector<Kokkos::View<LO*,LA_device> > > > fixedDOF; // Fixed D
 
 Teuchos::RCP<ParameterManager<Node> > params;                 // Manager for nodal parameter values
 
+int averaged_loss_set = -1;                                   // Set with the averaged loss (-1 if off)
+vector<int> averaged_loss_varnum;                             // Loss variable index per block (-1 if absent)
+vector<vector<View_Sc1> > averaged_loss_wts;                  // scale*cbar_e/mwt per element [block][grp]
+
 vector<int> num_derivs_required;                              // Required AD derivative count per variable set
 int type_AD;                                                  // Selected AD type identifier
 
@@ -2235,6 +2261,7 @@ Teuchos::RCP<Teuchos::Time> group_timer = Teuchos::TimeMonitor::getNewCounter("M
 Teuchos::RCP<Teuchos::Time> wkset_timer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::AssemblyManager::createWorkset()"); // Workset creation timer
 Teuchos::RCP<Teuchos::Time> group_database_create_timer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::AssemblyManager::dataBase - assignment"); // Group database assignment timer
 Teuchos::RCP<Teuchos::Time> group_database_basis_timer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::AssemblyManager::dataBase - basis"); // Group basis-building timer
+Teuchos::RCP<Teuchos::Time> mass_eigs_timer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::AssemblyManager::getElementMassEigs()"); // Element mass eigenvalue bounds timer
 
 }; // Class: AssemblyManager
 

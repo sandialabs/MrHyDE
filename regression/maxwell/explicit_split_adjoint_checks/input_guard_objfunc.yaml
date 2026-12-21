@@ -1,0 +1,18 @@
+%YAML 1.1
+---
+# Guard deck: an objective with the E[x] term of the EM energy only, which the explicit adjoint would
+# differentiate as the whole energy; the run must stop before its forward.
+ANONYMOUS:
+  Mesh input file: input_fwe_pec.yaml
+  Physics input file: input_fwe_pec.yaml
+  Discretization input file: input_fwe_pec.yaml
+  Parameters input file: input_fwe_pec.yaml
+  Functions input file: input_fwe_pec.yaml
+  Solver input file: input_fwe_pec.yaml
+  Analysis input file: input_fwe_pec.yaml
+  Postprocess input file: input_fwe_pec.yaml
+  Postprocess:
+    Objective functions:
+      EM Energy:
+        function: '0.5*permittivity*E[x]*E[x]'
+...

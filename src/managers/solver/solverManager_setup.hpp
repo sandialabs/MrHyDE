@@ -152,6 +152,8 @@ void SolverManager<Node>::completeSetup() {
   
   if (fully_explicit) {
     this->setupExplicitMass();
+    this->setupExplicitMassConstraints();
+    this->setupExplicitSplit();
   }
   
   if (print_mass) {
@@ -250,8 +252,30 @@ void SolverManager<Node>::completeSetup() {
     share_auxiliary_data(linalg->context_BndryL2);
   }
   
+  this->setupTrajectoryCheckpointing();
+
   debugger->print("**** Finished SolverManager::completeSetup()");
   
+}
+
+// ========================================================================================
+// ========================================================================================
+
+template<class Node>
+bool SolverManager<Node>::adjointRequested() const {
+  // const access, so no default is written into the deck
+  const Teuchos::ParameterList & deck = *settings;
+  if (!deck.isSublist("Analysis")) {
+    return false;
+  }
+  const Teuchos::ParameterList & apl = deck.sublist("Analysis");
+  const string atype = apl.isType<string>("analysis type") ? apl.get<string>("analysis type") : string("forward");
+  if (atype == "UQ" || atype == "DCI") {
+    return apl.isSublist("UQ") && apl.sublist("UQ").isType<bool>("compute adjoint") &&
+           apl.sublist("UQ").get<bool>("compute adjoint");
+  }
+  return atype == "adjoint" || atype == "forward+adjoint" || atype == "ROL" || atype == "ROL2" ||
+         atype == "ROLStoch" || atype == "hessian" || atype == "HDSA";
 }
 
 // ========================================================================================
@@ -464,6 +488,8 @@ SolverManager<Node>::auxToPrimaryGids(const size_t & set,
   const int field_num = aux->getFieldNum(field);
   std::unordered_map<GO,GO> aux2prim;
   GO conflictGid = -1;
+  // Fully explicit and matrix free on more than one rank, getGIDs reads a dropped view; the overlapped map holds the same GIDs by LID
+  const bool from_map = fully_explicit && assembler->matrix_free && linalg->getHaveOverlapped();
   for (size_t b = 0; b < mesh->block_names.size(); ++b) {
     const std::string & block_name = mesh->block_names[b];
     TEUCHOS_TEST_FOR_EXCEPTION(var >= disc->offsets[set][b].size(), std::runtime_error,
@@ -478,10 +504,11 @@ SolverManager<Node>::auxToPrimaryGids(const size_t & set,
       const LO local_elem_id = disc->my_elements[b](e);
       std::vector<GO> aux_gids;
       aux->getElementGIDs(local_elem_id, aux_gids, block_name);
-      const std::vector<GO> prim_gids = disc->getGIDs(set, b, local_elem_id);
+      const std::vector<GO> prim_gids = from_map ? std::vector<GO>() : disc->getGIDs(set, b, local_elem_id);
       for (size_t j = 0; j < aux_off.size(); ++j) {
         const GO aux_gid = aux_gids[aux_off[j]];
-        const GO prim_gid = prim_gids[prim_off[j]];
+        const GO prim_gid = from_map ? linalg->overlapped_map[set]->getGlobalElement(disc->dof_lids[set](local_elem_id, prim_off[j]))
+                                     : prim_gids[prim_off[j]];
         auto ins = aux2prim.emplace(aux_gid, prim_gid);
         if (!ins.second && ins.first->second != prim_gid && conflictGid < 0) conflictGid = aux_gid;
       }
@@ -684,6 +711,58 @@ void SolverManager<Node>::buildAuxiliaryCurl(const size_t & set,
   cols.outCol = outCol;
   cntxt->block.curl = block_prec::detail::filterCopyCrs<Node>(
     *C_aux, pivot_map, col_map, target_map, pivot_map, rows, cols);
+}
+
+// ========================================================================================
+// Discrete curl C_h of 'exact B update', Panzer's interpolation of curl E into the B basis. Its column
+// map is the map of the overlapped E, so C_h E needs no communication (applyExplicitCurl).
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::buildExplicitCurl() {
+  Teuchos::TimeMonitor localtimer(*explicitcurlbuildtimer);
+  const std::string names[2] = {"E", "B"};
+  Teuchos::RCP<panzer::ConnManager> conn = mesh->getSTKConnManager();
+  Teuchos::RCP<panzer::DOFManager> aux[2];
+  std::unordered_map<GO,GO> aux2prim[2];
+  for (size_t set = 0; set < 2; ++set) {
+    std::vector<basis_RCP> blockBases;
+    for (size_t b = 0; b < mesh->block_names.size(); ++b) {
+      blockBases.push_back(disc->basis_pointers[b][useBasis[set][b][0]]);
+    }
+    aux[set] = this->buildAuxDofManager(conn, names[set], blockBases, true);
+    aux2prim[set] = this->auxToPrimaryGids(set, aux[set], names[set], 0, "Exact B update");
+  }
+  const auto C_aux = block_prec::thyraToTpetraCrs<Node>(
+    panzer::buildInterpolation(conn, aux[0], aux[1], names[0], names[1],
+                               Intrepid2::OPERATOR_CURL, 1000, false, true, false));
+
+  block_prec::detail::RowsFromTable<Node> rows;
+  rows.srcRow = this->primaryRowTable(linalg->owned_map[1], C_aux->getRowMap(), aux2prim[1], "Exact B update");
+
+  const Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > col_map =
+    linalg->getHaveOverlapped() ? linalg->overlapped_map[0] : linalg->owned_map[0];
+  const Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > aux_cols = C_aux->getColMap();
+  const LO n_cols = static_cast<LO>(aux_cols->getLocalNumElements());
+  Kokkos::View<LO*, LA_device> outCol("explicit_curl_col", n_cols);
+  auto outColHost = Kokkos::create_mirror_view(outCol);
+  GO noColGid = -1;
+  for (LO c = 0; c < n_cols; ++c) {
+    auto it = aux2prim[0].find(aux_cols->getGlobalElement(c));
+    // getLocalElement gives -1 for a GID that is not on the map
+    outColHost(c) = (it == aux2prim[0].end()) ? LO(-1) : col_map->getLocalElement(it->second);
+    if (outColHost(c) < 0 && noColGid < 0) noColGid = aux_cols->getGlobalElement(c);
+  }
+  Kokkos::deep_copy(outCol, outColHost);
+  GO worst = -1;
+  Teuchos::reduceAll<int, GO>(*Comm, Teuchos::REDUCE_MAX, 1, &noColGid, &worst);
+  TEUCHOS_TEST_FOR_EXCEPTION(worst >= 0, std::runtime_error,
+    "Exact B update: auxiliary column GID " << worst << " has no E DOF on the overlapped E map.");
+
+  block_prec::detail::ColumnsFromTable<Node> cols;
+  cols.outCol = outCol;
+  explicitCurl = block_prec::detail::filterCopyCrs<Node>(
+    *C_aux, linalg->owned_map[1], col_map, linalg->owned_map[0], linalg->owned_map[1], rows, cols);
 }
 
 // ========================================================================================
@@ -1049,53 +1128,11 @@ void SolverManager<Node>::setupExplicitMass() {
 
   debugger->print("**** Starting SolverManager::setupExplicitMass()");
   
-  bool compute_matrix = true;
-  if (assembler->lump_mass || assembler->matrix_free) {
-    compute_matrix = false;
+  for (size_t set=0; set<useBasis.size(); ++set) {
+    this->buildExplicitMass(set);
   }
   
   for (size_t set=0; set<useBasis.size(); ++set) {
-    matrix_RCP mass;
-    
-    assembler->updatePhysicsSet(set);
-    if (compute_matrix) {
-      explicitMass.push_back(linalg->getNewMatrix(set));
-      if (linalg->getHaveOverlapped()) {
-        mass = linalg->getNewOverlappedMatrix(set);
-      }
-      else {
-        mass = explicitMass[set];
-      }
-    }
-    
-    diagMass.push_back(linalg->getNewVector(set));
-    vector_RCP diagMass_over;
-    if (linalg->getHaveOverlapped()) {
-      diagMass_over = linalg->getNewOverlappedVector(set);
-    } 
-    else {
-      diagMass_over = diagMass[set];
-    }
-    
-    assembler->getWeightedMass(set,mass,diagMass_over);
-    
-    if (linalg->getHaveOverlapped()) {
-      linalg->exportVectorFromOverlapped(set,diagMass[set], diagMass_over);
-      if (compute_matrix) {
-        linalg->exportMatrixFromOverlapped(set,explicitMass[set], mass);
-      }
-    }
-    
-  }
-
-  debugger->print("**** Starting SolverManager::setupExplicitMass() - fillComplete");
-  
-  for (size_t set=0; set<useBasis.size(); ++set) {
-    
-    if (compute_matrix) {
-      linalg->fillComplete(explicitMass[set]);
-    }
-    
     if (store_vectors) {
       q_pcg.push_back(linalg->getNewVector(set));
       z_pcg.push_back(linalg->getNewVector(set));
@@ -1109,6 +1146,535 @@ void SolverManager<Node>::setupExplicitMass() {
   }
   
   debugger->print("**** Finished SolverManager::setupExplicitMass()");
+
+}
+
+// ========================================================================================
+// Build (or rebuild) the explicit mass of one set: the assembled matrix, unless lumped or
+// matrix-free, and its diagonal (Jacobi preconditioner or lumped mass)
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::buildExplicitMass(const size_t & set) {
+
+  debugger->print("**** Starting SolverManager::buildExplicitMass()");
+  
+  bool compute_matrix = true;
+  if (assembler->lump_mass || assembler->matrix_free) {
+    compute_matrix = false;
+  }
+  
+  matrix_RCP mass;
+  
+  assembler->updatePhysicsSet(set);
+  if (compute_matrix) {
+    if (explicitMass.size() > set) {
+      explicitMass[set] = linalg->getNewMatrix(set);
+    }
+    else {
+      explicitMass.push_back(linalg->getNewMatrix(set));
+    }
+    if (linalg->getHaveOverlapped()) {
+      mass = linalg->getNewOverlappedMatrix(set);
+    }
+    else {
+      mass = explicitMass[set];
+    }
+  }
+  
+  if (diagMass.size() > set) {
+    diagMass[set] = linalg->getNewVector(set);
+  }
+  else {
+    diagMass.push_back(linalg->getNewVector(set));
+  }
+  vector_RCP diagMass_over;
+  if (linalg->getHaveOverlapped()) {
+    diagMass_over = linalg->getNewOverlappedVector(set);
+  } 
+  else {
+    diagMass_over = diagMass[set];
+  }
+  
+  assembler->getWeightedMass(set,mass,diagMass_over);
+  
+  if (linalg->getHaveOverlapped()) {
+    linalg->exportVectorFromOverlapped(set,diagMass[set], diagMass_over);
+    if (compute_matrix) {
+      linalg->exportMatrixFromOverlapped(set,explicitMass[set], mass);
+    }
+  }
+  
+  if (compute_matrix) {
+    linalg->fillComplete(explicitMass[set]);
+  }
+  
+  debugger->print("**** Finished SolverManager::buildExplicitMass()");
+
+}
+
+// ========================================================================================
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::setupAveragedLoss(const size_t & set) {
+
+  debugger->print("**** Starting SolverManager::setupAveragedLoss()");
+
+  // The loss c*(u^n + u^{n+1})/2 gives (M + dt/2 M_c)(u^{n+1}-u^n)/dt = r(u^n),
+  // which assumes a single explicit stage with b = 1
+  TEUCHOS_TEST_FOR_EXCEPTION(numstages[set] != 1 || butcher_b[set](0) != 1.0, std::runtime_error,
+                             "Error: averaged loss requires a single-stage explicit tableau with b = 1 on the loss set");
+
+  // Weight the element mass of the loss variable by 1 + dt/2*cbar_e/mwt, then rebuild the
+  // mass of this set, so the matrix, its diagonal and the matrix-free apply all use
+  // M + dt/2 M_c with the full element masses
+  assembler->updatePhysicsSet(set);
+  assembler->setAveragedLossWeights(set, averaged_loss_var, 0.5*deltat);
+  this->buildExplicitMass(set);
+  // The rebuild replaced the assembled mass, so impose the fixed DOFs again (after the loss term)
+  this->applyExplicitMassConstraints(set);
+
+  averaged_loss_dt = deltat;
+  averaged_loss_ready = true;
+
+  if (verbosity >= 10) {
+    Teuchos::Array<typename Teuchos::ScalarTraits<ScalarT>::magnitudeType> mnorm(1);
+    diagMass[set]->normInf(mnorm);
+    if (Comm->getRank() == 0) {
+      cout << "***** Averaged loss on set " << setnames[set] << ": max diag(M + dt/2 M_c) = " << mnorm[0] << endl;
+    }
+  }
+
+  debugger->print("**** Finished SolverManager::setupAveragedLoss()");
+
+}
+
+// ========================================================================================
+// The explicit update solves M du = wt*res, where res is zero on fixed DOFs.
+// M couples fixed and free DOFs, so du would be nonzero on the fixed DOFs and the
+// free DOFs would not be updated with M_II. Store the owned flags for matrixFreePCG, then
+// replace the fixed rows and columns of the assembled mass by the identity.
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::setupExplicitMassConstraints() {
+  
+  debugger->print("**** Starting SolverManager::setupExplicitMassConstraints()");
+  
+  for (size_t set=0; set<useBasis.size(); ++set) {
+    
+    // Flags on the owned map (used by matrixFreePCG)
+    auto owned_fixed_host = this->getExplicitFixedFlags(set, linalg->owned_map[set]);
+    Kokkos::View<bool*,LA_device> owned_fixed("fixed DOFs on owned map", owned_fixed_host.extent(0));
+    GO num_fixed = 0;
+    for (size_t k=0; k<owned_fixed_host.extent(0); ++k) {
+      if (owned_fixed_host(k)) {
+        num_fixed++;
+      }
+    }
+    Kokkos::deep_copy(owned_fixed, owned_fixed_host);
+    explicitFixedDOF.push_back(owned_fixed);
+    
+    // The global count decides whether applyExplicitMassConstraints calls the collective
+    // fillComplete, so every rank takes the same branch, including ranks that own no
+    // fixed rows (they may still have fixed columns)
+    GO global_num_fixed = 0;
+    Teuchos::reduceAll<int, GO>(*Comm, Teuchos::REDUCE_SUM, 1, &num_fixed, &global_num_fixed);
+    explicitNumFixedDOF.push_back(global_num_fixed);
+    
+    this->applyExplicitMassConstraints(set);
+  }
+  
+  debugger->print("**** Finished SolverManager::setupExplicitMassConstraints()");
+  
+}
+
+// ========================================================================================
+// Deck data and reduced mesh data only, so every rank throws or none does.
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::setupExplicitSplit() {
+
+  debugger->print("**** Starting SolverManager::setupExplicitSplit()");
+
+  explicit_cfg = ExplicitSplitConfig();
+  explicit_cfg.mass_tol = linalg->linearTOL;
+  explicit_cfg.mass_maxit = linalg->maxLinearIters;
+  explicitMassInv.clear();
+  for (size_t set=0; set<setnames.size(); ++set) {
+    ExplicitMassInverse minv;
+    if (!assembler->lump_mass) {
+      minv.mode = assembler->matrix_free ? ExplicitMassInverse::Mode::MatrixFreePCG :
+                  use_custom_PCG ? ExplicitMassInverse::Mode::PCG : ExplicitMassInverse::Mode::L2;
+    }
+    minv.direct = linalg->context_L2[set]->use_direct;
+    minv.tol = explicit_cfg.mass_tol;
+    minv.maxit = explicit_cfg.mass_maxit;
+    minv.timer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::SolverManager::applyExplicitMassInverse() - " + setnames[set]);
+    explicitMassInv.push_back(minv);
+  }
+  if (assembler->lump_mass && dimension == 3) {
+    for (size_t block=0; block<blocknames.size(); ++block) {
+      topo_RCP topo = mesh->getCellTopology(blocknames[block]);
+      bool edge = false;
+      for (size_t set=0; set<physics->types.size(); ++set) {
+        for (const string & type : physics->types[set][block]) {
+          edge = edge || type.substr(0,5) == "HCURL";
+        }
+      }
+      TEUCHOS_TEST_FOR_EXCEPTION(edge && topo->getBaseKey() != shards::Hexahedron<8>::key, std::runtime_error,
+                                 "Error: 'Solver: lump mass: true' with 'fully explicit: true' needs hexahedral elements in 3D "
+                                 "(the row-sum lumped edge mass is not consistent on other cells), but block " + blocknames[block] +
+                                 " has " + topo->getName() + " elements; use 'use custom PCG: true' or 'matrix free: true' instead.");
+    }
+  }
+  const Teuchos::ParameterList & solver_list = settings->sublist("Solver");
+  explicit_cfg.operator_check = solver_list.isParameter("explicit adjoint operator check") &&
+                                solver_list.get<bool>("explicit adjoint operator check");
+  explicit_cfg.curl_update = solver_list.isParameter("exact B update") && solver_list.get<bool>("exact B update");
+  if (explicit_cfg.curl_update) {
+    string fail;
+    if (dimension != 3) {
+      fail += "\n  a 3D mesh (a 2D B has no Piola map, so curl E lies in its space only on affine cells)";
+    }
+    if (setnames.size() != 2) {
+      fail += "\n  exactly two physics sets (E, B)";
+    }
+    else {
+      for (size_t block=0; block<blocknames.size(); ++block) {
+        if (!(varlist[0][block].size() == 1 && varlist[0][block][0] == "E" &&
+              varlist[1][block].size() == 1 && varlist[1][block][0] == "B")) {
+          fail += "\n  set 0 = {E} and set 1 = {B} on block " + blocknames[block];
+        }
+        const auto & mods = physics->modules[1][block];
+        if (!(mods.size() == 1 && mods[0]->label == "maxwell" &&
+              !physics->physics_settings[1][block].get<bool>("use leap frog", false))) {
+          fail += "\n  the module maxwell alone in physics set " + setnames[1] + ", without 'use leap frog', on block " +
+                  blocknames[block];
+        }
+      }
+      if (numstages[1] != 1 || maxnumstages[1] != 1 || BDForder[1] != 1 || std::abs(butcher_A[1](0,0)) > 1.0e-14) {
+        fail += "\n  a single explicit stage with 'transient BDF order: 1' in physics set " + setnames[1];
+      }
+      if (explicitNumFixedDOF[1] > 0) {
+        fail += "\n  no Dirichlet condition in physics set " + setnames[1];
+      }
+      if (averaged_loss && averaged_loss_set == 1) {
+        fail += "\n  no averaged loss in physics set " + setnames[1] + " (the exact update has no B mass to add it to)";
+      }
+    }
+    if (assembler->lump_mass) {
+      fail += "\n  'Solver: lump mass: false' (the exact update replaces the consistent-mass solve of B)";
+    }
+    if (!multiscale_manager.is_null() && multiscale_manager->subgridModels.size() > 0) {
+      fail += "\n  no subgrid models";
+    }
+    if (!mesh->use_stk_mesh || settings->get<bool>("enable memory purge", false)) {
+      fail += "\n  an STK mesh and 'enable memory purge: false' (C_h is built from the mesh connectivity)";
+    }
+    TEUCHOS_TEST_FOR_EXCEPTION(!fail.empty(), std::runtime_error,
+      "Error: 'Solver: exact B update: true' replaces the B residual and mass solve by B <- B - dt C_h E, "
+      "with C_h the discrete curl, which requires:" + fail);
+    this->buildExplicitCurl();
+  }
+  // 'Solver: mass inverse: Chebyshev': a fixed polynomial in D^-1 M replaces the mass solve (chebyshevMassInverse)
+  string inverse = solver_list.isParameter("mass inverse") ? solver_list.get<string>("mass inverse") : "solve";
+  TEUCHOS_TEST_FOR_EXCEPTION(inverse != "solve" && inverse != "Chebyshev", std::runtime_error,
+                             "Error: 'Solver: mass inverse' must be 'solve' or 'Chebyshev', got '" + inverse + "'");
+  explicitChebWork = vector<vector<vector_RCP> >(setnames.size());
+  if (inverse == "Chebyshev") {
+    TEUCHOS_TEST_FOR_EXCEPTION(assembler->lump_mass, std::runtime_error,
+                               "Error: 'Solver: mass inverse: Chebyshev' needs 'Solver: lump mass: false'");
+    // The same predicate as the mass apply: the sparse database exists only with both flags
+    const bool sparse_db = settings->sublist("Solver").get<bool>("use basis database",false) &&
+                           settings->sublist("Solver").get<bool>("use mass database",false) &&
+                           settings->sublist("Solver").get<bool>("sparse mass format",false);
+    TEUCHOS_TEST_FOR_EXCEPTION(sparse_db && !assembler->matrix_free, std::runtime_error,
+                               "Error: 'Solver: mass inverse: Chebyshev' with 'Solver: matrix free: false' needs "
+                               "'Solver: sparse mass format: false' or 'Solver: use mass database: false' "
+                               "(the sparse mass database does not fill the assembled mass)");
+    int forced = solver_list.isParameter("Chebyshev degree") ? solver_list.get<int>("Chebyshev degree") : 0;
+    const size_t nsets = setnames.size();
+    // Element bounds (Wathen 1987) hold for diagMass, which sums the element diagonals
+    vector<vector<ScalarT> > elo(nsets), ehi(nsets);
+    vector<ScalarT> local(3*nsets), global(3*nsets);
+    for (size_t set=0; set<nsets; ++set) {
+      bool shared = assembler->getElementMassEigs(set, elo[set], ehi[set]);
+      local[3*set] = elo[set].empty() ? -DBL_MAX : -*std::min_element(elo[set].begin(), elo[set].end());
+      local[3*set+1] = ehi[set].empty() ? -DBL_MAX : *std::max_element(ehi[set].begin(), ehi[set].end());
+      local[3*set+2] = shared ? 1.0 : 0.0;
+    }
+    Teuchos::reduceAll(*Comm, Teuchos::REDUCE_MAX, (int)local.size(), local.data(), global.data());
+    // Elements with an eigenvalue within 10% of an end of the interval, and all elements
+    vector<ScalarT> count(2*nsets, 0.0), gcount(2*nsets, 0.0);
+    for (size_t set=0; set<nsets; ++set) {
+      for (size_t e=0; e<elo[set].size(); ++e) {
+        count[2*set] += (ehi[set][e] > 0.9*global[3*set+1] || elo[set][e] < -global[3*set]/0.9) ? 1.0 : 0.0;
+      }
+      count[2*set+1] = elo[set].size();
+    }
+    Teuchos::reduceAll(*Comm, Teuchos::REDUCE_SUM, (int)count.size(), count.data(), gcount.data());
+    for (size_t set=0; set<nsets; ++set) {
+      if (explicit_cfg.curl_update && set == 1) {
+        continue;   // B is updated with C_h, not with its mass inverse
+      }
+      ExplicitMassInverse & minv = explicitMassInv[set];
+      minv.mode = ExplicitMassInverse::Mode::Chebyshev;
+      minv.lo = -global[3*set];
+      minv.hi = global[3*set+1];
+      TEUCHOS_TEST_FOR_EXCEPTION(!(minv.lo > 0.0 && minv.hi < DBL_MAX), std::runtime_error,
+                                 "Error: the Chebyshev mass inverse of physics set " + setnames[set] +
+                                 " needs positive definite element masses, got eig(D_e^-1 M_e) in [" +
+                                 std::to_string(minv.lo) + ", " + std::to_string(minv.hi) + "]");
+      TEUCHOS_TEST_FOR_EXCEPTION(global[3*set+2] > 0.0, std::runtime_error,
+                                 "Error: the Chebyshev mass inverse of physics set " + setnames[set] +
+                                 " needs 'Solver: sparse mass format: false' on this mesh: an element has two DOFs "
+                                 "that are one global DOF (a periodic direction one element wide)");
+      ScalarT bound = (minv.hi - minv.lo)/(minv.hi + minv.lo);
+      // D^-1 M = I on every element: degree 1 is exact
+      if (minv.hi - minv.lo > 1.0e-12*minv.hi) {
+        ScalarT sigma = (minv.hi + minv.lo)/(minv.hi - minv.lo);
+        // Below 1e-14 the recurrence's round-off dominates; a tolerance >= 1 asks for degree 1
+        ScalarT target = std::min(std::max(minv.tol, (ScalarT)1.0e-14), (ScalarT)1.0);
+        minv.degree = forced > 0 ? forced : std::max(1, (int)std::ceil(std::acosh(1.0/target)/std::acosh(sigma)));
+        bound = 1.0/std::cosh(minv.degree*std::acosh(sigma));
+      }
+      // 1/T_k holds in exact arithmetic; the recurrence adds about k unit round-offs
+      minv.eps = std::max(bound, 5.0*minv.degree*std::numeric_limits<ScalarT>::epsilon());
+      if (minv.degree > 1) {
+        explicitChebWork[set] = {linalg->getNewVector(set), linalg->getNewVector(set)};
+        if (assembler->matrix_free && linalg->getHaveOverlapped()) {
+          explicitChebWork[set].push_back(linalg->getNewOverlappedVector(set));
+          explicitChebWork[set].push_back(linalg->getNewOverlappedVector(set));
+        }
+      }
+      if (Comm->getRank() == 0 && (verbosity >= 5 || explicit_cfg.operator_check)) {
+        std::ostringstream line;
+        line << std::scientific << std::setprecision(10) << "[EXPLICIT-MASS] Chebyshev mass inverse on set "
+             << setnames[set] << ": eig(D^-1 M) in [" << minv.lo << ", " << minv.hi << "] from "
+             << (long long)gcount[2*set] << " of " << (long long)gcount[2*set+1]
+             << " elements (within 10% of an end), degree " << minv.degree << " (" << minv.degree-1
+             << " mass applies), relative error <= " << std::setprecision(3) << minv.eps;
+        cout << line.str() << endl;
+      }
+    }
+  }
+  explicit_cfg.adjoint = (solver_type == "transient" && !postproc.is_null() && this->adjointRequested());
+
+  // The adjoint weights every time step, and the second-order split adds end terms at the first and last
+  string keys;
+  if (!postproc.is_null()) {
+    if (postproc->write_frequency != 1) { keys += " write frequency = " + std::to_string(postproc->write_frequency); }
+    // compare with the defaults: PostprocessManager::setup has already added both keys to the list
+    if (postproc->record_start > -DBL_MAX) { keys += string(keys.empty() ? " " : ", ") + "record start time is set"; }
+    if (postproc->record_stop < DBL_MAX) { keys += string(keys.empty() ? " " : ", ") + "record stop time is set"; }
+  }
+  if (!keys.empty() && explicit_split_second_order && !explicit_cfg.adjoint && Comm->getRank() == 0) {
+    cout << "MrHyDE WARNING: explicit split second order assumes the objective is recorded at every time step, "
+         << "but in Postprocess" << keys << ". The objective then mixes the recorded steps with end terms at the "
+         << "first and last time step, and the explicit split adjoint gradient will not match it." << endl;
+  }
+
+  if (explicit_cfg.adjoint) {
+    string fail;
+    if (dimension != 3) {
+      fail += "\n  a 3D mesh (the 2D maxwell residual is not scaled by 1/eps)";
+    }
+    if (setnames.size() != 2) {
+      fail += "\n  exactly two physics sets (E, B)";
+    }
+    else {
+      for (size_t block=0; block<blocknames.size(); ++block) {
+        if (!(varlist[0][block].size() == 1 && varlist[0][block][0] == "E" &&
+              varlist[1][block].size() == 1 && varlist[1][block][0] == "B")) {
+          fail += "\n  set 0 = {E} and set 1 = {B} on block " + blocknames[block];
+        }
+        // The deck's boundary conditions on every block, as the worksets get them (STK meshes only)
+        bool neumann = false;
+        if (disc->var_bcs.size() > 1) {
+          for (const vector<string> & side_bcs : disc->var_bcs[1][block]) {
+            neumann = neumann || std::find(side_bcs.begin(), side_bcs.end(), "Neumann") != side_bcs.end();
+          }
+        }
+        if (neumann) {
+          fail += "\n  no Neumann (ABC) condition on B (block " + blocknames[block] + ")";
+        }
+      }
+    }
+    for (size_t set=0; set<setnames.size(); ++set) {
+      if (numstages[set] != 1 || maxnumstages[set] != 1) {
+        fail += "\n  a single-stage scheme in physics set " + setnames[set];
+      }
+      if (BDForder[set] != 1) {
+        fail += "\n  'transient BDF order: 1' in physics set " + setnames[set];
+      }
+      if (std::abs(butcher_A[set](0,0)) > 1.0e-14) {
+        fail += "\n  an explicit stage (Butcher A(0,0) = 0) in physics set " + setnames[set];
+      }
+    }
+
+    explicit_cfg.eps = this->explicitSplitConstant("permittivity", &fail);
+    explicit_cfg.mu = this->explicitSplitConstant("permeability", &fail);
+
+    if (params->discretized_param_names.size() != 1) {
+      fail += "\n  exactly one discretized parameter (the control), found " +
+              std::to_string(params->discretized_param_names.size());
+    }
+    else {
+      const string pname = params->discretized_param_names[0];
+      const size_t nfail = fail.size();
+      explicit_cfg.control_block = curlControlBlocks(settings->sublist("Functions"), blocknames, pname, &fail);
+      const vector<bool> & ctrl = explicit_cfg.control_block;
+      if (std::find(ctrl.begin(), ctrl.end(), true) == ctrl.end() && fail.size() == nfail) {
+        fail += "\n  'current x/y/z' = curl(" + pname + ")[x/y/z] written in 'current x/y/z' itself on every control "
+                "block, but no block's 'current x/y/z' names " + pname;
+      }
+    }
+    if (params->num_active_params > 0) {
+      fail += "\n  no active scalar parameters (the sweep gives them no gradient), found " +
+              std::to_string(params->num_active_params);
+    }
+
+    // The sweep needs dt M^{-1} as one fixed linear map; an iterative mass solve gives that only to its tolerance
+    bool exact_mass = true, l2_mass = false;
+    for (size_t set=0; set<explicitMassInv.size(); ++set) {
+      if (explicit_cfg.curl_update && set == 1) {
+        continue;   // B is updated with C_h, not with its mass inverse
+      }
+      const ExplicitMassInverse & minv = explicitMassInv[set];
+      exact_mass = exact_mass && minv.exactlyLinear();
+      l2_mass = l2_mass || minv.mode == ExplicitMassInverse::Mode::L2;
+    }
+    if (!exact_mass) {
+      std::ostringstream tol;
+      tol << explicit_cfg.mass_tol;
+      fail += "\n  'Solver: linear TOL' <= 1e-12 for the consistent-mass solves, got " + tol.str() +
+              " (or 'Solver: lump mass: true')";
+    }
+    if (l2_mass) {
+      fail += "\n  'Solver: use custom PCG: true', 'Solver: matrix free: true' or 'Solver: lump mass: true' (the default mass solve shares "
+              "its linear solver with the L2 projection of the initial state)";
+    }
+
+    if (!keys.empty()) {
+      fail += "\n  the objective recorded at every time step, but in Postprocess" + keys;
+    }
+
+    // The sweep differentiates the EM energy of 'integrated control' objectives and the l2reg and curlreg terms
+    std::set<string> seen;
+    for (const objective & obj : postproc->objectives) {
+      if (!seen.insert(obj.name).second) { // one instance per block
+        continue;
+      }
+      if (obj.weight != 0.0 && obj.type != "integrated control") {
+        fail += "\n  type 'integrated control' (the EM energy) for every objective with a nonzero weight, but '" +
+                obj.name + "' has type '" + obj.type + "'";
+      }
+      for (const regularization & reg : obj.regularizations) {
+        if (reg.type != "integrated" || reg.location != "volume" || (reg.name != "l2reg" && reg.name != "curlreg")) {
+          fail += "\n  integrated volume regularizations named l2reg (0.5*|p|^2) or curlreg (0.5*|curl p|^2), not '" +
+                  obj.name + "/" + reg.name + "' (type " + reg.type + ", location " + reg.location + ")";
+        }
+      }
+    }
+
+    if (ckpt_gradient) {
+      if (explicit_cfg.operator_check) {
+        fail += "\n  'explicit adjoint operator check: false' under checkpointing "
+                "('explicit adjoint operator check' reads the stored forward states)";
+      }
+    }
+
+    TEUCHOS_TEST_FOR_EXCEPTION(!fail.empty(), std::runtime_error,
+      "Error: with 'fully explicit: true', a gradient or Hessian-vector product uses the adjoint of the 3D Maxwell "
+      "E/B split, which requires:" + fail);
+  }
+
+  debugger->print("**** Finished SolverManager::setupExplicitSplit()");
+
+}
+
+// ========================================================================================
+// Host flags marking which local elements of map are fixed (Dirichlet) DOFs of one set.
+// isFixedDOF is indexed by the spatial LID on the overlapped map (or the owned map if there
+// is none), so each GID is looked up there.
+// ========================================================================================
+
+template<class Node>
+typename Kokkos::View<bool*,typename Node::device_type>::host_mirror_type
+SolverManager<Node>::getExplicitFixedFlags(const size_t & set,
+                                           const Teuchos::RCP<const Tpetra::Map<LO,GO,Node> > & map) {
+  
+  auto fixed_host = Kokkos::create_mirror_view(assembler->isFixedDOF[set]);
+  Kokkos::deep_copy(fixed_host, assembler->isFixedDOF[set]);
+  LO num_phase_dof = disc->getNumPhaseDOFs(set);
+  auto fixed_map = linalg->owned_map[set];
+  if (linalg->getHaveOverlapped()) {
+    fixed_map = linalg->overlapped_map[set];
+  }
+  
+  Kokkos::View<bool*,LA_device> flags("fixed DOF flags", map->getLocalNumElements());
+  auto flags_host = Kokkos::create_mirror_view(flags);
+  for (size_t k=0; k<flags_host.extent(0); ++k) {
+    LO lid = fixed_map->getLocalElement(map->getGlobalElement((LO)k));
+    flags_host(k) = lid != Teuchos::OrdinalTraits<LO>::invalid() && fixed_host(lid/num_phase_dof);
+  }
+  return flags_host;
+  
+}
+
+// ========================================================================================
+// Assembled mass of one set: zero the fixed rows and columns and put ones on the diagonal.
+// Collective (fillComplete). Called after every (re)build of the assembled mass.
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::applyExplicitMassConstraints(const size_t & set) {
+  
+  debugger->print("**** Starting SolverManager::applyExplicitMassConstraints()");
+  
+  typedef typename Node::execution_space LA_exec;
+  
+  if (set < explicitNumFixedDOF.size() && explicitNumFixedDOF[set] > 0 && set < explicitMass.size()) {
+    
+    matrix_RCP mass = explicitMass[set];
+    auto row_map = mass->getRowMap();
+    auto col_map = mass->getColMap();
+    
+    auto col_fixed_host = this->getExplicitFixedFlags(set, col_map);
+    Kokkos::View<bool*,LA_device> col_fixed("fixed DOFs on column map", col_fixed_host.extent(0));
+    Kokkos::deep_copy(col_fixed, col_fixed_host);
+    
+    // Column index of the diagonal on fixed rows, -1 on free rows
+    auto row_fixed_host = this->getExplicitFixedFlags(set, row_map);
+    Kokkos::View<LO*,LA_device> diag_col("diagonal column of fixed rows", row_map->getLocalNumElements());
+    auto diag_col_host = Kokkos::create_mirror_view(diag_col);
+    for (size_t k=0; k<diag_col_host.extent(0); ++k) {
+      diag_col_host(k) = row_fixed_host(k) ? col_map->getLocalElement(row_map->getGlobalElement((LO)k)) : -1;
+    }
+    Kokkos::deep_copy(diag_col, diag_col_host);
+    
+    mass->resumeFill();
+    auto local_mass = mass->getLocalMatrixDevice();
+    auto rowptr = local_mass.graph.row_map;
+    auto cols = local_mass.graph.entries;
+    auto vals = local_mass.values;
+    parallel_for("explicit mass fixed DOFs",
+                 RangePolicy<LA_exec>(0,local_mass.numRows()),
+                 MRHYDE_LAMBDA (const int row ) {
+      bool fixed_row = diag_col(row) >= 0;
+      for (size_type j=rowptr(row); j<rowptr(row+1); ++j) {
+        if (fixed_row || col_fixed(cols(j))) {
+          vals(j) = (cols(j) == diag_col(row)) ? 1.0 : 0.0;
+        }
+      }
+    });
+    linalg->fillComplete(explicitMass[set]);
+  }
+  
+  debugger->print("**** Finished SolverManager::applyExplicitMassConstraints()");
   
 }
 
@@ -1121,8 +1687,7 @@ void SolverManager<Node>::setupDiscretizedParamMass() {
 
   debugger->print("**** Starting SolverManager::setupDiscretizedParamMass()");
   
-  // Hard coding this to always assemble the matrix
-  // Can relax this and allow matrix-free later
+  // P is constant, so it is assembled even when the state is matrix free.
   bool compute_matrix = true;
   
   matrix_RCP pmass;
@@ -1130,13 +1695,10 @@ void SolverManager<Node>::setupDiscretizedParamMass() {
   if (compute_matrix) {
     
     paramMass = linalg->getNewParamMatrix();
-    
-    if (linalg->getHaveOverlapped()) {
-      pmass = linalg->getNewOverlappedParamMatrix();
-    }
-    else {
-      pmass = paramMass;
-    }
+    // Always assemble on the overlapped parameter graph: getHaveOverlapped() describes the
+    // state (false on one rank when fully explicit and matrix free), and the owned
+    // parameter matrix has no graph to sum element contributions into.
+    pmass = linalg->getNewOverlappedParamMatrix();
     
   }
   
@@ -1149,16 +1711,17 @@ void SolverManager<Node>::setupDiscretizedParamMass() {
     diagParamMass_over = diagParamMass;
   }
   
-  vector<bool> include_block = this->resolveParamRieszMetric();
+  param_riesz_blocks = this->resolveParamRieszMetric();
   
   assembler->getParamMass(pmass, diagParamMass_over,
-                          param_riesz.l2_weight, param_riesz.semi_weight, include_block);
+                          param_riesz.l2_weight, param_riesz.semi_weight, param_riesz_blocks,
+                          compute_matrix);
   
   if (linalg->getHaveOverlapped()) {
     linalg->exportParamVectorFromOverlapped(diagParamMass, diagParamMass_over);
-    if (compute_matrix) {
-      linalg->exportParamMatrixFromOverlapped(paramMass, pmass);
-    }
+  }
+  if (compute_matrix) {
+    linalg->exportParamMatrixFromOverlapped(paramMass, pmass);
   }
   
 
@@ -1175,6 +1738,12 @@ void SolverManager<Node>::setupDiscretizedParamMass() {
     paramMass = Teuchos::null;
     diagParamMass = Teuchos::null;
     return;
+  }
+  if (P != paramMass) {
+    params->control_blocks_key = this->paramRieszBlocksKey();
+    if (explicit_cfg.adjoint) {
+      this->checkExplicitControlBlocks();
+    }
   }
   
   Teuchos::RCP<MrHyDE_ParamRiesz> riesz;
@@ -1200,9 +1769,9 @@ void SolverManager<Node>::setupDiscretizedParamMass() {
   params->setParamMass(D, riesz);
   
   if (verbosity >= 5 && Comm->getRank() == 0) {
-    const auto nblocks_used = std::count(include_block.begin(), include_block.end(), true);
+    const auto nblocks_used = std::count(param_riesz_blocks.begin(), param_riesz_blocks.end(), true);
     std::cout << "[RieszMap] P = " << param_riesz.l2_weight << "*M + " << param_riesz.semi_weight
-              << "*S over " << nblocks_used << " of " << include_block.size() << " blocks, apply "
+              << "*S over " << nblocks_used << " of " << param_riesz_blocks.size() << " blocks, apply "
               << param_riesz.apply << ", dim " << paramMass->getGlobalNumRows()
               << (P != paramMass ? ", control rows " + std::to_string(P->getGlobalNumRows()) : "")
               << (param_riesz.drop_zeros ? ", -" + std::to_string(dropped_zeros) + " zeros" : "")
@@ -1230,9 +1799,9 @@ vector<bool> SolverManager<Node>::resolveParamRieszMetric() {
   TEUCHOS_TEST_FOR_EXCEPTION(param_riesz.apply != "diagonal" && param_riesz.apply != "exact" &&
                              param_riesz.apply != "iterative", std::runtime_error,
                              "Riesz map: apply must be diagonal, exact or iterative");
-  TEUCHOS_TEST_FOR_EXCEPTION(param_riesz.apply != "diagonal" && (assembler->lump_mass || assembler->matrix_free),
+  TEUCHOS_TEST_FOR_EXCEPTION(param_riesz.apply != "diagonal" && assembler->lump_mass,
                              std::runtime_error,
-                             "Riesz map: apply exact/iterative needs an assembled matrix (unset lump mass / matrix free)");
+                             "Riesz map: apply exact/iterative cannot use a lumped mass; unset lump mass");
   if (param_riesz.apply == "iterative") {
     TEUCHOS_TEST_FOR_EXCEPTION(param_riesz.prec != "RefMaxwell" && param_riesz.prec != "Jacobi",
                                std::runtime_error,
@@ -1395,6 +1964,58 @@ vector<bool> SolverManager<Node>::resolveParamRieszMetric() {
   return include_block;
 }
 
+// ========================================================================================
+// Type "regularizer" takes its blocks from the objectives that hold its terms.
+// ========================================================================================
+
+template<class Node>
+string SolverManager<Node>::paramRieszBlocksKey() const {
+  if (param_riesz.type != "regularizer") {
+    return "'Solver: Parameter Riesz map: blocks'";
+  }
+  std::set<string> names;
+  for (size_t r=0; r<postproc->objectives.size(); ++r) {
+    for (const regularization & reg : postproc->objectives[r].regularizations) {
+      if (reg.type == "integrated" && reg.weight != 0.0 && reg.location == "volume") {
+        names.insert(postproc->objectives[r].name);
+      }
+    }
+  }
+  string key;
+  for (const string & name : names) {
+    key += (key.empty() ? "" : " and ") + ("'Postprocess: Objective functions: " + name + ": blocks'");
+  }
+  return key;
+}
+
+// ========================================================================================
+// Deck data only, so every rank throws or none does.
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::checkExplicitControlBlocks() const {
+  string fail;
+  if (params->discretized_param_names.size() == 1) {
+    const string pname = params->discretized_param_names[0];
+    const vector<bool> & control = explicit_cfg.control_block;
+    for (size_t block=0; block<blocknames.size(); ++block) {
+      if (control[block] && !param_riesz_blocks[block]) {
+        fail += "\n  " + blocknames[block] + ": current = curl(" + pname + ")";
+      }
+    }
+  }
+  for (size_t r=0; r<postproc->objectives.size(); ++r) {
+    for (const regularization & reg : postproc->objectives[r].regularizations) {
+      if (reg.type == "integrated" && reg.weight != 0.0 && reg.location == "volume" && !param_riesz_blocks[reg.block]) {
+        fail += "\n  " + blocknames[reg.block] + ": regularization " + postproc->objectives[r].name + "/" + reg.name;
+      }
+    }
+  }
+  TEUCHOS_TEST_FOR_EXCEPTION(!fail.empty(), std::runtime_error,
+    "Error: the control lives on the Riesz map's blocks only, but the explicit split adjoint's gradient is "
+    "nonzero on these other blocks; list them in " + this->paramRieszBlocksKey() + ":" + fail);
+}
+
 //========================================================================
 //========================================================================
 
@@ -1422,6 +2043,13 @@ void SolverManager<Node>::setButcherTableau(const vector<string> & tableau, cons
     tmp_butcher_b = Kokkos::View<ScalarT*,HostDevice>("butcher_b",1);
     tmp_butcher_b(0) = 1.0;
     tmp_butcher_c = Kokkos::View<ScalarT*,HostDevice>("butcher_c",1);
+  }
+  else if (myTableau == "FWE-midpoint") { // forward Euler with the stage (source) time at t_n + dt/2
+    tmp_butcher_A = Kokkos::View<ScalarT**,HostDevice>("butcher_A",1,1);
+    tmp_butcher_b = Kokkos::View<ScalarT*,HostDevice>("butcher_b",1);
+    tmp_butcher_b(0) = 1.0;
+    tmp_butcher_c = Kokkos::View<ScalarT*,HostDevice>("butcher_c",1);
+    tmp_butcher_c(0) = 0.5;
   }
   else if (myTableau == "CN") {
     tmp_butcher_A = Kokkos::View<ScalarT**,HostDevice>("tmp_butcher_A",2,2);

@@ -130,15 +130,41 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
   if (!is_adjoint) { // forward solve - adaptive time stepping
     is_final_time = false;
     vector<vector_RCP> sol = initial;
-    
-    if (usestrongDBCs) {
-      for (size_t set=0; set<initial.size(); ++set) {
-        assembler->updatePhysicsSet(set);
-        this->setDirichlet(set,sol[set]);
-      }
+
+    // Second-order E/B split: B^n (set 1) is stored half a step ahead of E^n, so the output and
+    // errors use Bhat^n = (B^{n-1} + B^n)/2, with Bhat^0 = B(0). The stored states stay as
+    // computed (the adjoint replays them). The stored B^0 starts with a half step,
+    // B(0) + (dt/2) M_B^{-1} r_B(E(0)), so that it approximates B(t_{1/2}) (setForwardStartState).
+    // The objective at t_n (n >= 1) pairs E^n ~ E(t_n) with B^{n-1} ~ B(t_{n-1/2}), so the
+    // rectangle sum of reportObjective is a midpoint rule on B. On E it becomes the trapezoid
+    // rule with the end terms (dt/2) S_E(E^0) - (dt/2) S_E(E^N) (addEnergyEndTerm).
+    bool align_B = fully_explicit && explicit_split_second_order;
+    vector<vector_RCP> sol_out = sol;
+    this->setForwardStartState(sol);
+    Teuchos::RCP<TrajectoryStore<Node> > trajectory = this->checkpointedTrajectory(postproc->is_incremental);
+    if (!trajectory.is_null()) {
+      trajectory->begin(this->countTimeSteps(current_time, end_time), sol);
+    }
+    if (align_B) { // initial[1] still holds B(0), with its Dirichlet values
+      sol_out[1] = linalg->getNewOverlappedVector(1);
+      sol_out[1]->assign(*(initial[1]));
     }
     
-    postproc->record(sol,current_time,0,deltat);
+    postproc->record(sol,current_time,0,deltat,sol_out);
+    if (!trajectory.is_null()) {
+      trajectory->record(0, sol, current_time, deltat);
+    }
+
+    // E-only end terms of the objective: S_E = 0.5 eps int_obs |E|^2 (the EM-energy objective)
+    bool end_terms = align_B && postproc->compute_objective && !postproc->is_incremental;
+    ScalarT eps_end = end_terms ? this->explicitSplitConstant("permittivity") : 1.0;
+    // Before the first step, so a deck the adjoint cannot differentiate stops before its forward run
+    if (fully_explicit && (explicit_cfg.adjoint || end_terms) && !postproc->explicit_forms_checked) {
+      this->checkExplicitForms();
+    }
+    if (end_terms) {
+      postproc->addEnergyEndTerm(0, sol[0], 0.5*deltat*eps_end);
+    }
     
     vector<vector<vector_RCP> > sol_prev;
     for (size_t set=0; set<sol.size(); ++set) {
@@ -175,10 +201,24 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
         current_time += deltat;
         stepProg += 1;
         multiscale_manager->completeTimeStep();
-        postproc->record(sol,current_time,stepProg,deltat);
+        if (align_B) { // sol_prev[1][0] holds B^{n-1}
+          sol_out[1]->update(0.5, *(sol_prev[1][0]), 0.5, *(sol[1]), 0.0);
+          vector<vector_RCP> sol_obj = {sol[0], sol_prev[1][0]};
+          postproc->record(sol,current_time,stepProg,deltat,sol_out,sol_obj);
+        }
+        else {
+          postproc->record(sol,current_time,stepProg,deltat,sol_out);
+        }
+        if (!trajectory.is_null()) {
+          trajectory->record(stepProg, sol, current_time, deltat);
+        }
         
       }
       else { // something went wrong, cut time step and try again
+        TEUCHOS_TEST_FOR_EXCEPTION(align_B, std::runtime_error,
+                                   "Error: explicit split second order requires a fixed time step (no time step cuts).");
+        TEUCHOS_TEST_FOR_EXCEPTION(!trajectory.is_null(), std::runtime_error,
+                                   "Error: checkpointed adjoints require a fixed time step (no time step cuts).");
         deltat *= 0.5;
         numCuts += 1;
         for (size_t set=0; set<sol.size(); ++set) {
@@ -191,16 +231,24 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
           cout << "**** Current time is " << current_time << endl << endl;
           cout << "*******************************************************" << endl << endl << endl;
         }
-        
+
       }
     }
-    // If the final step doesn't fall when a write is requested, catch that here  
+    // If the final step doesn't fall when a write is requested, catch that here
     if (stepProg % postproc->write_frequency != 0 && postproc->write_solution) {
-      postproc->writeSolution(sol, current_time);
+      postproc->writeSolution(sol_out, current_time);
+    }
+    if (end_terms) {
+      postproc->addEnergyEndTerm(0, sol[0], -0.5*deltat*eps_end);
     }
   }
+  else if (fully_explicit) { // adjoint of the fully explicit E/B split (no AD)
+    current_time = final_time;
+    is_final_time = true;
+    this->explicitSplitAdjoint(gradient);
+  }
   else { // adjoint solve - fixed time stepping based on forward solve
-  
+
     current_time = final_time;
     is_final_time = true;
     
@@ -239,7 +287,16 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
     // TODO will this be affected by having physics sets with different timesteppers?
     int store_index = 0;
     auto & soln_source = postproc->is_incremental_adjoint ? postproc->incr_soln : postproc->soln;
-    size_t numFwdSteps = soln_source[set]->getTotalTimes(store_index)-1;
+    Teuchos::RCP<TrajectoryStore<Node> > trajectory = this->checkpointedTrajectory(postproc->is_incremental_adjoint);
+    TrajectoryStepper<vector<vector_RCP> > stepper;
+    size_t numFwdSteps = 0;
+    if (trajectory.is_null()) {
+      numFwdSteps = soln_source[set]->getTotalTimes(store_index)-1;
+    }
+    else {
+      numFwdSteps = trajectory->numRecordedSteps();
+      stepper = this->recomputeStepper(postproc->is_incremental_adjoint);
+    }
 
     for (size_t timeiter = 0; timeiter<numFwdSteps; timeiter++) {
       size_t cindex = numFwdSteps-timeiter;
@@ -255,22 +312,30 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
       // TMW: this is specific to implicit Euler
       // Needs to be generalized
       // Also, need to implement checkpoint/recovery
-      bool fndu = soln_source[set]->extract(sol[set], cindex);
-      if (!fndu) {
-        TEUCHOS_TEST_FOR_EXCEPTION(true,std::runtime_error,"Error: MrHyDE was not able to find forward solution");
+      ScalarT t_prev = 0.0;
+      if (trajectory.is_null()) {
+        bool fndu = soln_source[set]->extract(sol[set], cindex);
+        if (!fndu) {
+          TEUCHOS_TEST_FOR_EXCEPTION(true,std::runtime_error,"Error: MrHyDE was not able to find forward solution");
+        }
+        bool fndup = soln_source[set]->extract(sol_prev[set], cindex-1);
+        if (!fndup) {
+          TEUCHOS_TEST_FOR_EXCEPTION(true,std::runtime_error,"Error: MrHyDE was not able to find previous forward solution");
+        }
+        t_prev = soln_source[set]->getSpecificTime(store_index, cindex-1);
       }
-      bool fndup = soln_source[set]->extract(sol_prev[set], cindex-1);
-      if (!fndup) {
-        TEUCHOS_TEST_FOR_EXCEPTION(true,std::runtime_error,"Error: MrHyDE was not able to find previous forward solution");
+      else {
+        vector<vector_RCP> u_k, u_km1;
+        trajectory->fetch(static_cast<int>(cindex), stepper, u_k, u_km1, t_prev);
+        sol[set] = u_k[set];
+        sol_prev[set] = u_km1[set];
       }
       //params->updateDynamicParams(cindex-1);
       params->updateDynamicParams(cindex-1);
       //assembler->performGather(set,u_prev[set],0,0);
       //assembler->resetPrevSoln(set);
 
-      int stime_index = cindex-1;
-
-      current_time = soln_source[set]->getSpecificTime(store_index, stime_index);
+      current_time = t_prev;
       postproc->setTimeIndex(cindex);
       assembler->updateStage(stage, current_time, deltat);
       
@@ -290,6 +355,13 @@ void SolverManager<Node>::transientSolver(vector<vector_RCP> & initial,
       
       is_final_time = false;
       
+    }
+    if (!trajectory.is_null() && numFwdSteps > 0 && Comm->getRank() == 0 && ckpt_settings.report) {
+      size_t stored_states = 0;
+      for (const auto & times : soln_source[set]->extractAllTimes()) {
+        stored_states += times.size();
+      }
+      cout << trajectory->summary(stored_states) << endl;
     }
     
   }
@@ -662,6 +734,13 @@ int SolverManager<Node>::nonlinearSolver(const size_t & set, const size_t & stag
     }
   }
   
+  // Only rank 0 sets status, and every rank must cut the time step together
+  if (!is_adjoint) {
+    int gstatus = 0;
+    Teuchos::reduceAll(*Comm, Teuchos::REDUCE_MAX, 1, &status, &gstatus);
+    status = gstatus;
+  }
+  
   debugger->print(1, "******** Finished SolverManager::nonlinearSolver");
   
   return status;
@@ -688,6 +767,16 @@ int SolverManager<Node>::explicitSolver(const size_t & set, const size_t & stage
   debugger->print(1, "******** Starting SolverManager::explicitSolver ...");
   
   int status = 0;
+
+  // Built here rather than in setupExplicitMass(), since it needs finalized functions
+  if (averaged_loss && (int)set == averaged_loss_set) {
+    if (!averaged_loss_ready) {
+      this->setupAveragedLoss(set);
+    }
+    TEUCHOS_TEST_FOR_EXCEPTION(deltat != averaged_loss_dt, std::runtime_error,
+                               "Error: averaged loss does not support a changing time step");
+  }
+
   assembler->updatePhysicsSet(set);
   
   if (usestrongDBCs) {
@@ -709,71 +798,56 @@ int SolverManager<Node>::explicitSolver(const size_t & set, const size_t & stage
     }
   }
 
+  // 'exact B update': du = -dt b C_h E^{n+1} replaces B's residual and mass solve
+  const bool curl = explicit_cfg.curl_update && set == 1;
+
   // *********************** COMPUTE THE RESIDUAL **************************
-    
-  current_res_over->putScalar(0.0);
-  matrix_RCP J_over;
-  
-  auto paramvec = params->getDiscretizedParamsOver();
-  auto paramdot = params->getDiscretizedParamsDotOver();
-  assembler->assembleRes(set, stage, sol, sol_stage, sol_prev, phi, phi_stage, phi_prev,
-                         paramvec, paramdot, current_res_over, J_over, isTransient, current_time, deltat);
-  
-  if (linalg->getHaveOverlapped()) {
-    linalg->exportVectorFromOverlapped(set, current_res, current_res_over);
+
+  if (!curl) {
+    current_res_over->putScalar(0.0);
+    matrix_RCP J_over;
+
+    auto paramvec = params->getDiscretizedParamsOver();
+    auto paramdot = params->getDiscretizedParamsDotOver();
+    assembler->assembleRes(set, stage, sol, sol_stage, sol_prev, phi, phi_stage, phi_prev,
+                           paramvec, paramdot, current_res_over, J_over, isTransient, current_time, deltat);
+
+    if (linalg->getHaveOverlapped()) {
+      linalg->exportVectorFromOverlapped(set, current_res, current_res_over);
+    }
   }
 
-  Teuchos::Array<typename Teuchos::ScalarTraits<ScalarT>::magnitudeType> rnorm(1);
-  current_res->norm2(rnorm);
   //KokkosTools::print(current_res);
   
   // *********************** SOLVE THE LINEAR SYSTEM **************************
   
-  if (rnorm[0]>1.0e-100) {
-    // Given m = diag(M^-1)
-    // Given timewt = b(stage)*deltat
-    // Compute du = timewt*m*res
-    // Compute u += du
-    
-    ScalarT wt = deltat*butcher_b[set](stage);
-    
-    
-    if (!assembler->lump_mass) {
-      vector_RCP current_du, current_du_over;
+  vector_RCP current_du;
+  if (store_vectors) {
+    current_du = du[set];
+  }
+  else {
+    current_du = linalg->getNewVector(set);
+  }
+
+  bool update = true;
+  if (curl) {
+    this->applyExplicitCurl(sol[0], current_du, deltat*butcher_b[set](stage));
+  }
+  else {
+    update = this->applyExplicitMassInverse(set, current_res, current_du, stage);
+  }
+  if (update) {
+
+    if (explicitMassInv[set].mode != ExplicitMassInverse::Mode::Lumped) {
+      vector_RCP current_du_over;
       if (store_vectors) {
-        current_du = du[set];
         current_du_over = du_over[set];
       }
-      else {
-        current_du = linalg->getNewVector(set);
-        if (linalg->getHaveOverlapped()) {
-          current_du_over = linalg->getNewOverlappedVector(set);
-        }
-        else {
-          current_du_over = current_du;
-        }
-      }
-
-      current_du_over->putScalar(0.0);
-      if (linalg->getHaveOverlapped()) {
-        current_du->putScalar(0.0);
-      }
-
-      current_res->scale(wt);
-      if (assembler->matrix_free) {
-        this->matrixFreePCG(set, current_res, current_du, diagMass[set],
-                            settings->sublist("Solver").get("linear TOL",1.0e-2),
-                            settings->sublist("Solver").get("max linear iters",100));
+      else if (linalg->getHaveOverlapped()) {
+        current_du_over = linalg->getNewOverlappedVector(set);
       }
       else {
-        if (use_custom_PCG) {
-          this->PCG(set, explicitMass[set], current_res, current_du, diagMass[set],
-                    settings->sublist("Solver").get("linear TOL",1.0e-2),
-                    settings->sublist("Solver").get("max linear iters",100));
-        }
-        else {
-          linalg->linearSolverL2(set, explicitMass[set], current_res, current_du);
-        }
+        current_du_over = current_du;
       }
       if (linalg->getHaveOverlapped()) {
         linalg->importVectorToOverlapped(set, current_du_over, current_du);
@@ -783,10 +857,6 @@ int SolverManager<Node>::explicitSolver(const size_t & set, const size_t & stage
       
     }
     else {
-      typedef typename Node::execution_space LA_exec;
-      
-      // can probably avoid du in this case
-      // sol += sol + wt*res/dm
       vector_RCP current_sol;
       if (linalg->getHaveOverlapped()) {
         current_sol = linalg->getNewVector(set);
@@ -796,16 +866,7 @@ int SolverManager<Node>::explicitSolver(const size_t & set, const size_t & stage
         current_sol = sol_stage[stage];
       }
 
-      //auto du_view = current_du->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
-      auto sol_view = current_sol->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
-      auto res_view = current_res->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
-      auto dm_view = diagMass[set]->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
-      
-      parallel_for("explicit solver apply invdiag",
-                   RangePolicy<LA_exec>(0,sol_view.extent(0)),
-                   MRHYDE_LAMBDA (const int k ) {
-        sol_view(k,0) += wt*res_view(k,0)/dm_view(k,0);
-      });
+      current_sol->update(1.0, *(current_du), 1.0);
 
       if (linalg->getHaveOverlapped()) {
         linalg->importVectorToOverlapped(set, sol_stage[stage], current_sol);
@@ -825,7 +886,7 @@ int SolverManager<Node>::explicitSolver(const size_t & set, const size_t & stage
   }
   
   debugger->print(1, "******** Finished SolverManager::explicitSolver");
-  
+
   return status;
 }
 
@@ -996,11 +1057,22 @@ void SolverManager<Node>::matrixFreePCG(const size_t & set, vector_RCP & b, vect
   r->assign(*b);
   r->update(-one,*q,one);
   
+  // Fixed DOFs: zero r and M*p there, so the iteration only sees M_II and x keeps its fixed values
+  auto fixed = explicitFixedDOF[set];
+  auto r_view = r->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
+  auto q_view = q->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
+  parallel_for("PCG mask res",
+               RangePolicy<LA_exec>(0,r_view.extent(0)),
+               MRHYDE_LAMBDA (const int k ) {
+    if (fixed(k)) {
+      r_view(k,0) = 0.0;
+    }
+  });
+  
   r->norm2(rnorm);
   ScalarT r0 = rnorm[0];
   
   auto M_view = M->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
-  auto r_view = r->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
   auto z_view = z->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
   
   while (iter<maxiter && rnorm[0]/r0>tol) {
@@ -1035,6 +1107,13 @@ void SolverManager<Node>::matrixFreePCG(const size_t & set, vector_RCP & b, vect
       if (linalg->getHaveOverlapped()) {
         linalg->exportVectorFromOverlapped(set, q, q_over);
       }
+      parallel_for("PCG mask Mp",
+                   RangePolicy<LA_exec>(0,q_view.extent(0)),
+                   MRHYDE_LAMBDA (const int k ) {
+        if (fixed(k)) {
+          q_view(k,0) = 0.0;
+        }
+      });
     }
     
     p->dot(*q,dotprod);
@@ -1050,5 +1129,64 @@ void SolverManager<Node>::matrixFreePCG(const size_t & set, vector_RCP & b, vect
   if (verbosity >= 10 && Comm->getRank() == 0) {
     cout << " ******* PCG Convergence Information: " << endl;
     cout << " *******     Iter: " << iter << "   " << "rnorm = " << rnorm[0]/r0 << endl;
+  }
+}
+
+// ========================================================================================
+// x = wt*P q(D^-1 M) D^-1 P rhs: Chebyshev semi-iteration on [lo, hi] from x = 0, so a fixed linear map; rhs is overwritten
+// ========================================================================================
+
+template<class Node>
+void SolverManager<Node>::chebyshevMassInverse(const size_t & set, const ExplicitMassInverse & minv,
+                                               const ScalarT & wt, vector_RCP & rhs, vector_RCP & x) {
+  typedef typename Node::execution_space LA_exec;
+  const ScalarT theta = 0.5*(minv.hi + minv.lo), delta = 0.5*(minv.hi - minv.lo);
+  auto fixed = explicitFixedDOF[set];
+  {
+    auto r_v = rhs->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
+    auto x_v = x->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
+    auto dm = diagMass[set]->template getLocalView<LA_device>(Tpetra::Access::ReadOnly);
+    // The masked 1/D keeps x and every search direction zero on fixed DOFs, so M acts as its free block
+    parallel_for("explicit Chebyshev start", RangePolicy<LA_exec>(0,r_v.extent(0)), MRHYDE_LAMBDA (const int k) {
+      r_v(k,0) *= wt;
+      x_v(k,0) = fixed(k) ? 0.0 : r_v(k,0)/(theta*dm(k,0));
+    });
+  }
+  if (minv.degree == 1) {
+    return;
+  }
+  vector<vector_RCP> & work = explicitChebWork[set];
+  vector_RCP d = work[0], q = work[1];
+  vector_RCP d_over = work.size() > 2 ? work[2] : d, q_over = work.size() > 2 ? work[3] : q;
+  d->assign(*x);
+  ScalarT rho = delta/theta;
+  for (int j=1; j<minv.degree; ++j) {
+    if (assembler->matrix_free) {
+      if (linalg->getHaveOverlapped()) {
+        linalg->importVectorToOverlapped(set, d_over, d);
+      }
+      q_over->putScalar(0.0);
+      assembler->applyMassMatrixFree(set, d_over, q_over);
+      if (linalg->getHaveOverlapped()) {
+        linalg->exportVectorFromOverlapped(set, q, q_over);
+      }
+    }
+    else {
+      explicitMass[set]->apply(*d, *q);
+    }
+    const ScalarT rho_new = 1.0/(2.0*theta/delta - rho), c1 = rho_new*rho, c2 = 2.0*rho_new/delta;
+    rho = rho_new;
+    {
+      auto r_v = rhs->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
+      auto d_v = d->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
+      auto x_v = x->template getLocalView<LA_device>(Tpetra::Access::ReadWrite);
+      auto q_v = q->template getLocalView<LA_device>(Tpetra::Access::ReadOnly);
+      auto dm = diagMass[set]->template getLocalView<LA_device>(Tpetra::Access::ReadOnly);
+      parallel_for("explicit Chebyshev step", RangePolicy<LA_exec>(0,r_v.extent(0)), MRHYDE_LAMBDA (const int k) {
+        r_v(k,0) -= q_v(k,0);
+        d_v(k,0) = c1*d_v(k,0) + (fixed(k) ? 0.0 : c2*r_v(k,0)/dm(k,0));
+        x_v(k,0) += d_v(k,0);
+      });
+    }
   }
 }

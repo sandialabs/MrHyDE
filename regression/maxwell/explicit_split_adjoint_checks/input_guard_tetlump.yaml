@@ -1,0 +1,19 @@
+%YAML 1.1
+---
+# Guard deck: 'lump mass: true' on tetrahedra, with the sparsifying mass quadrature off; the run must
+# stop at setup.
+ANONYMOUS:
+  Mesh input file: input_fwe_pec.yaml
+  Physics input file: input_fwe_pec.yaml
+  Discretization input file: input_fwe_pec.yaml
+  Parameters input file: input_fwe_pec.yaml
+  Functions input file: input_fwe_pec.yaml
+  Solver input file: input_fwe_pec.yaml
+  Analysis input file: input_fwe_pec.yaml
+  Postprocess input file: input_fwe_pec.yaml
+  Mesh:
+    shape: tet
+  Solver:
+    lump mass: true
+    use sparsifying mass quadrature: false
+...

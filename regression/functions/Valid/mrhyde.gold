@@ -1466,8 +1466,10 @@ Solver ->
  maximum time step cuts = 5   [default]
  explicit amplification factor = 10   [default]
  use parameter mass = 0   [default]
+ explicit split second order = 0   [default]
  print mass = 0   [default]
  initial type = L2-projection   [default]
+ averaged loss = 0   [default]
  transient Butcher tableau = BWE   [default]
  transient BDF order = 1   [default]
  transient startup Butcher tableau = BWE   [default]
@@ -1490,8 +1492,6 @@ Analysis ->
  save sensor data = 0   [default]
  sensor prefix = sensor   [default]
  additive normal noise standard dev = 0   [default]
- forward state recovery type = file   [default]
- number of checkpoints = 10   [default]
  ROL2 -> 
   General -> 
    Do magnitude check = 0   [default]

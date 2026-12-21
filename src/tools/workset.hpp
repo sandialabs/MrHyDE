@@ -574,7 +574,7 @@ namespace MrHyDE {
         
     int sidetype;
     string sidename, blockname;//, var;
-    int currentside, time_step;
+    int currentside, time_step = 0;
     
     bool have_rotation, have_rotation_phi;
     View_Sc3 rotation;

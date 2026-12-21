@@ -101,9 +101,31 @@ public:
    * @param current_soln Current solution vectors
    * @param current_time Current time value
    * @param stepnum      Time step number
+   * @param deltat       Time step size, used by the DFT accumulators and the sensors
    */
   void record(vector<vector_RCP> & current_soln, const ScalarT & current_time,
               const int & stepnum, const ScalarT & deltat);
+
+  /**
+   * @brief Records solution fields, with separate states for storage and for output
+   * @param current_soln States stored for the adjoint, written by writeStateToFile and used for the
+   *                     objectives and responses
+   * @param current_time Current time value
+   * @param stepnum      Time step number
+   * @param deltat       Time step size, used by the DFT accumulators and the sensors
+   * @param output_soln  States used for the exodus output, the DFT accumulators (NF2FF, lumped
+   *                     ports), errors, flux responses, integrated quantities, weighted norm and sensors
+   */
+  void record(vector<vector_RCP> & current_soln, const ScalarT & current_time,
+              const int & stepnum, const ScalarT & deltat, vector<vector_RCP> & output_soln);
+
+  /**
+   * @brief As above, with a third list of states for the objectives and responses
+   * @param objective_soln States used for the objectives and responses
+   */
+  void record(vector<vector_RCP> & current_soln, const ScalarT & current_time,
+              const int & stepnum, const ScalarT & deltat, vector<vector_RCP> & output_soln,
+              vector<vector_RCP> & objective_soln);
   
   /**
    * @brief Reports all collected postprocessing data
@@ -357,10 +379,62 @@ public:
                                const ScalarT & current_time,
                                const int & tindex,
                                const ScalarT & deltat);
-  
+
+  // Once per run: refuses objective and regularization functions the explicit adjoint does not differentiate
+  string checkExplicitForms(vector_RCP & E_over, vector_RCP & B_over, vector_RCP & p_over, const ScalarT & eps,
+                            const ScalarT & mu, const bool & adjoint, const bool & print);
+
+  /**
+   * @brief AD-free state gradient of the EM-energy 'integrated control' objectives (explicit split adjoint).
+   *        grad += sum_obj weight*scale*int_{obj block} u.v over the objective's quadrature, i.e.,
+   *        the gradient of weight*int 0.5*c*|u|^2 with scale = dt*c (c = eps for E, 1/mu for B).
+   *
+   * @param[in] set     Physics set (single vector-valued variable).
+   * @param[in] sol     State of the set (overlapped).
+   * @param[in] scale   dt times the coefficient of |u|^2/2 in the objective.
+   * @param[in,out] grad Gradient (owned map of set), summed into.
+   */
+  void addEnergyObjectiveGradState(const size_t & set, vector_RCP & sol, const ScalarT & scale,
+                                   vector_RCP & grad);
+
+  /**
+   * @brief AD-free end-point term of the EM-energy objective (explicit split, second order): adds
+   *        weight*scale*int_block |u|^2/2 to objective_end_term of every integrated control objective with
+   *        a nonzero weight (summed over ranks), as addEnergyObjectiveGradState differentiates it.
+   *
+   * @param[in] set   Physics set (single vector-valued variable).
+   * @param[in] sol   State of the set (overlapped).
+   * @param[in] scale Time weight times the coefficient of |u|^2/2 (e.g. +-dt/2 eps).
+   */
+  void addEnergyEndTerm(const size_t & set, vector_RCP & sol, const ScalarT & scale);
+
+  /**
+   * @brief AD-free control transpose (explicit split adjoint): sens = scale*int curl(phi_k).mu_E over the
+   *        blocks where the current is curl(<discretized parameter>), i.e., scale*F^T mu_E.
+   *
+   * @param[in] muE    E-space vector (overlapped).
+   * @param[in] scale  Scale factor (-1/eps for the 3D maxwell module).
+   * @param[in] control_block  Per block, whether its current is curl(<discretized parameter>).
+   * @param[out] sens  Result (owned parameter map, overwritten).
+   */
+  void computeControlTranspose(vector_RCP & muE, const ScalarT & scale, const vector<bool> & control_block,
+                               vector_RCP & sens);
+
+  /**
+   * @brief AD-free gradient of the volume regularizations (explicit split adjoint), identified by name:
+   *        'l2reg' = 0.5*|p|^2 and 'curlreg' = 0.5*|curl p|^2. Adds
+   *        scale*regwt*int p.phi_k (l2reg) or scale*regwt*int curl(p).curl(phi_k) (curlreg) over the
+   *        blocks of the objective that owns the regularization. Linear in p, so p = v gives R''v.
+   *
+   * @param[in] p_over  Discretized parameter (overlapped), e.g. one dynamic slot.
+   * @param[in] scale   Time weight of the slot (dt).
+   * @param[in,out] grad Gradient (owned parameter map), summed into.
+   */
+  void addRegularizationGradParam(vector_RCP & p_over, const ScalarT & scale, vector_RCP & grad);
+
   // ========================================================================================
   // ========================================================================================
-  
+
   /**
    * @brief Writes the current solution fields to output (Exodus, HDF5, etc.).
    *
@@ -700,6 +774,8 @@ public:
   bool save_adjoint_solution = false; ///< Whether to write adjoint solutions.
   bool is_incremental = false; ///< When true, record() routes to incr_soln and skips objective/output side effects.
   bool is_incremental_adjoint = false; ///< When true, adjoint transient loop reads state from incr_soln.
+  bool soln_checkpointed = false; ///< The adjoint recomputes the state from checkpoints, so record() does not store soln.
+  bool incr_soln_checkpointed = false; ///< The second-order adjoint recomputes the tangent from checkpoints, so record() does not store incr_soln.
   
   vector<fluxResponse> fluxes; ///< Flux responses computed on boundaries.
   vector<vector<integratedQuantity>> integratedQuantities; ///< Integrated quantities for each block.
@@ -721,6 +797,10 @@ public:
   
   vector<ScalarT> weighted_norms; ///< Weighted norms used for error or misfit.
   vector<vector_RCP> norm_wts; ///< Weight vectors for norm computations.
+  vector_RCP reg_grad_over, reg_grad_owned; ///< Work vectors reused by addRegularizationGradParam.
+  vector<vector<View_Sc3>> reg_elem_mats; ///< Regularization element matrices per objective and group (addRegularizationGradParam).
+  bool have_reg_elem_mats = false; ///< Whether reg_elem_mats has been built.
+  bool explicit_forms_checked = false; ///< Whether checkExplicitForms has run.
   bool have_norm_weights = false; ///< Whether norm weights have been initialized.
   
   bool compute_response, write_response, compute_error, compute_subgrid_error, compute_weighted_norm; ///< Flags for various postprocessing tasks.
@@ -737,7 +817,7 @@ public:
   int numNodesPerElem; ///< Number of nodes per element.
   int numCells; ///< Number of domain cells.
   size_t numBlocks; ///< Number of mesh blocks.
-  int time_index; ///< Current time index.
+  int time_index = 0; ///< Current time index.
   
   bool have_sensor_data, save_sensor_data, write_dakota_output, isTD, store_sensor_solution; ///< Sensor and time-dependent flags.
   
@@ -906,6 +986,7 @@ private:
   Teuchos::RCP<Teuchos::Time> computeDiscreteGradientTimer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::Postprocess::computeDiscreteSensitivities()"); ///< Timer for
   Teuchos::RCP<Teuchos::Time> objectiveGradParamTimer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::Postprocess::computeObjectiveGradParam()"); ///< Timer for objective computation.
   Teuchos::RCP<Teuchos::Time> objectiveGradStateTimer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::Postprocess::computeObjectiveGradState()"); ///< Timer for objective computation.
+  Teuchos::RCP<Teuchos::Time> regGradParamTimer = Teuchos::TimeMonitor::getNewCounter("MrHyDE::Postprocess::addRegularizationGradParam()"); ///< Timer for the AD-free regularization gradient.
   
 };
 }

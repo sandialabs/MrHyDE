@@ -8,6 +8,8 @@
 
 #include "solverManager.hpp"
 #include "paramRieszUtil.hpp"
+#include "deckFunctions.hpp"
+#include "scopeGuards.hpp"
 
 #include <unordered_map>
 
@@ -19,6 +21,8 @@ using namespace MrHyDE;
 #include "solverManager_setup.hpp"
 #include "solverManager_paramRiesz.hpp"
 #include "solverManager_solvers.hpp"
+#include "solverManager_explicitSplit.hpp"
+#include "solverManager_explicitChecks.hpp"
 #include "solverManager_util.hpp"
 
 // Explicit template instantiations

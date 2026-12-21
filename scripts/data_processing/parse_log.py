@@ -24,6 +24,21 @@ SOLVE_ITERS = re.compile(r"Number of Iterations = (\d+) [<=>]+ (\d+)")
 FLOAT = r"[-+]?\d\.\d+e[-+]\d+"
 TR_KEYS = ("iter", "value", "gnorm", "snorm", "delta", "nfval", "ngrad", "tr_flag", "iterCG", "flagCG")
 TR_ROW = re.compile(r"^\s*(\d+)" + (r"\s+(%s)" % FLOAT) * 4 + r"\s+(\d+)" * 5 + r"\s*$")
+TRAJ_SUMMARY = re.compile(r"\*\*\*\* Trajectory checkpointing: kind (\w+), steps (\d+), checkpoints (\d+), "
+                          r"re-solves (\d+), predicted (\d+), stored states (\d+)"
+                          r"(?:, mode ([\w-]+), disk slots (\d+), disk writes (\d+), disk reads (\d+))?")
+TRAJ_KEYS = ("kind", "steps", "checkpoints", "resolves", "predicted", "stored",
+             "mode", "disk_slots", "disk_writes", "disk_reads")
+TRAJ_CHOICE = re.compile(r"\*\*\*\* Trajectory checkpointing choice: ([\w-]+), steps (\d+), checkpoints (\d+), "
+                         r"disk slots (\d+), predicted re-solves (\d+), .* MB \((.*)\); kind (\w+), "
+                         r"state bytes (\d+) ?(owned|overlapped)?(?: \((\d+) overlapped\))?.*?, "
+                         r"all ranks (\d+) owned and (\d+) overlapped, RAM headroom (-?\d+) bytes, budget bound by (.+)$")
+TRAJ_CHOICE_KEYS = ("mode", "steps", "checkpoints", "disk_slots", "predicted", "reason", "kind",
+                    "state_bytes", "storage", "overlapped_bytes", "owned_total", "overlapped_total", "headroom", "bound")
+TRAJ_RELEASE = re.compile(r"\*\*\*\* Trajectory checkpointing release: kind (\w+), (\d+) bytes "
+                          r"(?:returned to the slot pool|freed) on rank 0")
+ROL_BANNERS = ("Gradient check", "Hessian-vector check", "Truncated CG Trust-Region Solver")
+ROL_END = "Optimization Terminated"
 ROL_ROW = re.compile(r"^\s*(\d+)\s+(%s)\s+(%s)" % (FLOAT, FLOAT))
 STEP_RTOL = 1.0e-6   # ROL prints seven significant digits
 # "[InnerKrylov] forward sweep 1, solve 17: outer 2 | B 2 solves, 19.50 its/solve, max 20 | ..."
@@ -33,6 +48,8 @@ INNER_SWEEP = re.compile(r"^\[InnerKrylov\] (forward|adjoint) sweep (\d+): (\d+)
 INNER_ROW = re.compile(r"^\s+(\S+)\s+(\d+)\s+([0-9.]+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$")
 INNER_KEYS = ("solves", "its", "max", "unconverged", "cap")   # its: mean iterations per inner solve
 INNER_HISTORY = re.compile(r"\[InnerKrylov\] (forward|adjoint) sweep (\d+), solve (\d+), split (\S+), inner solve (\d+)$")
+EXPLICIT_MASS = re.compile(r"\[EXPLICIT-MASS\] Chebyshev mass inverse on set (\S+): .*degree (\d+)")
+PCG_ITER = re.compile(r"\*{7}\s+Iter: (\d+)")
 
 ITER_TOL_FLOOR = 2
 ITER_TOL_FRAC = 0.15
@@ -123,6 +140,27 @@ def solve_iterations(lines, limit):
     return out
 
 
+def explicit_mass(lines):
+    """{set: degree} from the [EXPLICIT-MASS] lines of the Chebyshev mass inverse."""
+    return {m.group(1): int(m.group(2)) for m in (EXPLICIT_MASS.search(l) for l in lines) if m}
+
+
+def explicit_pcg_iterations(lines, sets=("Eeqn", "Beqn")):
+    """{set: median iterations} of the explicit mass PCG (verbosity >= 10); a step's solves follow 'sets'."""
+    steps = []
+    for line in lines:
+        if TIME_STEP in line:
+            steps.append([])
+        m = PCG_ITER.search(line)
+        if m and steps:
+            steps[-1].append(int(m.group(1)))
+    out = {}
+    for i, s in enumerate(sets):
+        v = sorted(st[i] for st in steps if len(st) == len(sets))
+        out[s] = (v[(len(v) - 1) // 2] + v[len(v) // 2]) / 2.0 if v else float("nan")
+    return out
+
+
 def inner_krylov(lines):
     """Per-solve [InnerKrylov] lines (verbosity >= 1): sweep, solve, outer, and per split INNER_KEYS except cap."""
     out = []
@@ -171,6 +209,113 @@ def trust_region_rows(lines):
             g = m.groups()
             rows.append(dict(zip(TR_KEYS, [int(g[0])] + [float(v) for v in g[1:5]] + [int(v) for v in g[5:]])))
     return rows
+
+
+def _typed(values, text_keys, keys):
+    return dict((k, v if (v is None or k in text_keys) else int(v)) for k, v in zip(keys, values))
+
+
+def trajectory_summaries(lines):
+    """One dict per checkpointed reverse sweep ('report: true'), keyed by TRAJ_KEYS."""
+    out = []
+    for line in lines:
+        m = TRAJ_SUMMARY.search(line)
+        if m:
+            out.append(_typed(m.groups(), ("kind", "mode"), TRAJ_KEYS))
+    return out
+
+
+def trajectory_choices(lines):
+    """One dict per checkpointed forward sweep ('report: true'), keyed by TRAJ_CHOICE_KEYS."""
+    out = []
+    for line in lines:
+        m = TRAJ_CHOICE.search(line.rstrip())
+        if m:
+            out.append(_typed(m.groups(), ("mode", "reason", "kind", "storage", "bound"), TRAJ_CHOICE_KEYS))
+    return out
+
+
+def trajectory_sweeps(lines):
+    """(choice, summary) per reverse sweep; the choice is the last one of the same kind before it, or None."""
+    last, out = {}, []
+    for line in lines:
+        choice = trajectory_choices([line])
+        if choice:
+            last[choice[0]["kind"]] = choice[0]
+        summary = trajectory_summaries([line])
+        if summary:
+            out.append((last.get(summary[0]["kind"]), summary[0]))
+    return out
+
+
+def trajectory_events(lines):
+    """('choice' | 'sweep' | 'release', kind, bytes released or None) per trajectory line, in log order."""
+    out = []
+    for line in lines:
+        choice, summary, m = trajectory_choices([line]), trajectory_summaries([line]), TRAJ_RELEASE.search(line)
+        if choice:
+            out.append(("choice", choice[0]["kind"], None))
+        elif summary:
+            out.append(("sweep", summary[0]["kind"], None))
+        elif m:
+            out.append(("release", m.group(1), int(m.group(2))))
+    return out
+
+
+def rol_initial_value(lines):
+    """Objective in ROL's iteration-0 status row (the one with '---' columns), or None."""
+    for line in lines:
+        parts = line.split()
+        if parts[:1] == ["0"] and "---" in parts and len(parts) > 1:
+            return float(parts[1])
+    return None
+
+
+def gradient_check_fd_column(lines):
+    """FD-approx column of ROL's gradient-check table, as printed strings."""
+    start = next((i for i, l in enumerate(lines) if l.strip() == "Gradient check"), None)
+    if start is None:
+        return []
+    out = []
+    for line in lines[start + 1:]:
+        if line.startswith("[GRAD-CHECK]"):
+            return out
+        parts = line.split()
+        if len(parts) == 4 and parts[0][0].isdigit():
+            out.append(parts[2])
+    return []
+
+
+def rol_block(lines):
+    """Non-blank lines from MrHyDE's first ROL banner through ROL's termination line."""
+    start = next((i for i, l in enumerate(lines) if l.strip() in ROL_BANNERS), None)
+    if start is None:
+        return []
+    out = []
+    for line in lines[max(start - 1, 0):]:
+        if line.strip():
+            out.append(line.rstrip())
+        if line.startswith(ROL_END):
+            break
+    return out
+
+
+def rol_without_sections(block, titles):
+    """A rol_block without the '='-bannered check sections whose titles are given."""
+    out, skip, i = [], False, 0
+    while i < len(block):
+        if block[i].startswith("====") and i + 2 < len(block) and block[i + 2].startswith("===="):
+            skip = block[i + 1].strip() in titles
+            if not skip:
+                out.extend(block[i:i + 3])
+            i += 3
+            continue
+        if block[i].strip() == ROL_BANNERS[-1]:
+            skip = False
+        if not skip:
+            out.append(block[i])
+        i += 1
+    return out
 
 
 def rol_rows(lines):
