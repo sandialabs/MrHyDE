@@ -70,8 +70,8 @@ Two forward runs of flag check the end terms of the second-order split: flag_fwd
 flag_fwd_split with the EM energy as an 'E part' and a 'B part' objective. The probe
 must find the E part of 'E part' energy and that of 'B part' zero, and the J of the two
 must agree to 1e-11 (the objective file holds 12 digits).
-Twenty guard decks are fwe_pec with one input the explicit adjoint cannot handle; each must
-exit nonzero within 300 s and print its message:
+Twenty-one guard decks are fwe_pec with one input the explicit adjoint cannot handle; each
+must exit nonzero within 300 s and print its message:
   guard_srcgate    the source not multiplied by src_gate
   guard_objective  an integrated-response objective
   guard_scalar     an active scalar parameter
@@ -95,6 +95,8 @@ exit nonzero within 300 s and print its message:
   guard_objdeg     the EM energy plus a quartic term in E[x]
   guard_regfunc    an l2reg with the x component only
   guard_ctrlalias  the control current of eblock-0_0_5 through helper functions
+  guard_ctrlhelper the control current of eblock-0_0_3 and eblock-0_0_5 through helper
+                   functions
   guard_wfreq      'write frequency: 5' in Postprocess
 The objective is quadratic in the control, so the secant identity checks hessVec
 exactly; the finite-difference Hessian-vector table and the Hessian symmetry check are
@@ -330,6 +332,8 @@ GUARDS = [
                     "name, not the function), but at a random ctrl_current 'RegObj/l2reg' differs from it by"),
   ('guard_ctrlalias', "'current x/y/z' = curl(ctrl_current)[x/y/z] written in 'current x/y/z' itself on every control "
                       "block, but at a random (E, ctrl_current) the control transpose and the residual differ by"),
+  ('guard_ctrlhelper', "'current x/y/z' = curl(ctrl_current)[x/y/z] written in 'current x/y/z' itself on every control "
+                       "block, but no block's 'current x/y/z' names ctrl_current"),
   ('guard_wfreq', "the objective recorded at every time step, but in Postprocess write frequency = 5"),
 ]
 for name, msg in GUARDS:
