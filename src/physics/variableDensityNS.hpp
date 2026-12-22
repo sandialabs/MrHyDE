@@ -162,6 +162,9 @@ namespace MrHyDE {
     int ux_num, uy_num, uz_num, pr_num, T_num, IQ_start;
 
     bool useSUPG, usePSPG, useGRADDIV, openSystem, inoutflow;
+    ScalarT cp_ref = 1.0;
+    bool have_cp_ref = false;
+    string cp_expr = "1004.5";
     
     Kokkos::View<ScalarT*,AssemblyDevice> model_params;
     

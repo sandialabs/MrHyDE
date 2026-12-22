@@ -9,6 +9,20 @@
 #include "variableDensityNS.hpp"
 using namespace MrHyDE;
 
+namespace {
+  // One divisor for every block, or the local division returns at block faces. defineFunctions fills this
+  // for every block on every rank, so a conflict is seen on all ranks even when a rank owns only one block.
+  struct ReferenceCp {
+    bool set = false;
+    ScalarT value = 1.0;
+    string source, error;
+  };
+  ReferenceCp & referenceCp() {
+    static ReferenceCp shared;
+    return shared;
+  }
+}
+
 // TODO :: grad-div stab in progress
 
 // ========================================================================================
@@ -54,6 +68,10 @@ VDNS<EvalT>::VDNS(Teuchos::ParameterList & settings, const int & dimension_)
   // If true, the constraint on the background pressure is different (for a closed domain)
   // see below
   inoutflow = settings.get<bool>("in/outflow",false);
+  have_cp_ref = settings.isParameter("reference cp");
+  if (have_cp_ref) {
+    cp_ref = settings.get<double>("reference cp");
+  }
   
 }
 
@@ -90,6 +108,41 @@ void VDNS<EvalT>::defineFunctions(Teuchos::ParameterList & fs,
   functionManager->addFunction("RGas",fs.get<string>("RGas","287.0"),"ip");
   // Prandtl number
   functionManager->addFunction("PrNum",fs.get<string>("PrNum","1.0"),"ip");
+  cp_expr = fs.get<string>("cp","1004.5");
+  
+  {
+    auto & shared = referenceCp();
+    ScalarT value = cp_ref;
+    string source = "'reference cp'";
+    bool parsed = true;
+    if (!have_cp_ref) {
+      string expr = cp_expr;
+      expr.erase(std::remove(expr.begin(), expr.end(), ' '), expr.end());
+      size_t len = 0;
+      try {
+        value = std::stod(expr, &len);
+      }
+      catch (const std::exception &) {
+        len = 0;
+      }
+      source = "cp '" + cp_expr + "'";
+      parsed = (len > 0 && len == expr.size());
+      if (!parsed && shared.error.empty()) {
+        shared.error = "VDNS: " + source + " is not a plain number. Set 'reference cp' under Physics to a constant, such as the background cp.";
+      }
+    }
+    if (parsed && !shared.set) {
+      shared.set = true;
+      shared.value = value;
+      shared.source = source;
+    }
+    else if (parsed && value != shared.value && shared.error.empty()) {
+      std::ostringstream msg;
+      msg << "VDNS: blocks use different reference cp values (" << shared.value << " from " << shared.source
+          << ", " << value << " from " << source << "). Set one 'reference cp' under Physics.";
+      shared.error = msg.str();
+    }
+  }
 
 }
 
@@ -223,7 +276,7 @@ void VDNS<EvalT>::volumeResidual() {
 
     {
       // Energy equation
-      // (w,rho dT/dt) + (w,rho u_1 dT/dx_1) + (dw/dx_1,lambda/cp dT/dx_1) - (w, 1/cp[dp0/dt + Q])
+      // (w,rho cp/cp_ref [dT/dt + u_1 dT/dx_1]) + (dw/dx_1,lambda/cp_ref dT/dx_1) - (w, 1/cp_ref[dp0/dt + Q])
       int T_basis = wkset->usebasis[T_num];
       auto basis = wkset->basis[T_basis];
       auto basis_grad = wkset->basis_grad[T_basis];
@@ -232,14 +285,19 @@ void VDNS<EvalT>::volumeResidual() {
       auto dT_dx = wkset->getSolutionField("grad(T)[x]"); 
       auto ux = wkset->getSolutionField("ux");
       auto off = subview(wkset->offsets,T_num,ALL());
+      bool local_cp = wkset->fully_explicit;
+      ScalarT cpref = cp_ref;
 
       parallel_for("VDNS T volume resid",
                    RangePolicy<AssemblyExec>(0,wkset->numElem),
                    MRHYDE_LAMBDA (const int elem ) {
         for (size_type pt=0; pt<basis.extent(2); pt++ ) {
-          EvalT F = rho(elem,pt)*(dT_dt(elem,pt) + ux(elem,pt)*dT_dx(elem,pt))*wts(elem,pt);
-          F -= (dp0dt(0) + source_T(elem,pt))/cp(elem,pt)*wts(elem,pt);
-          EvalT Fx = lambda(elem,pt)/cp(elem,pt)*dT_dx(elem,pt)*wts(elem,pt);
+          // Divide by the constant cp_ref; the explicit mass cannot carry cp, so that path keeps the local cp
+          EvalT cpd = local_cp ? cp(elem,pt) : EvalT(cpref);
+          EvalT cpr = cp(elem,pt)/cpd;
+          EvalT F = cpr*rho(elem,pt)*(dT_dt(elem,pt) + ux(elem,pt)*dT_dx(elem,pt))*wts(elem,pt);
+          F -= (dp0dt(0) + source_T(elem,pt))/cpd*wts(elem,pt);
+          EvalT Fx = lambda(elem,pt)/cpd*dT_dx(elem,pt)*wts(elem,pt);
           for( size_type dof=0; dof<basis.extent(1); dof++ ) {
             res(elem,off(dof)) += F*basis(elem,dof,pt,0) + Fx*basis_grad(elem,dof,pt,0);
           }
@@ -262,7 +320,10 @@ void VDNS<EvalT>::volumeResidual() {
             // TODO CHECK THIS, UNITS ETC.
             EvalT strongres = rho(elem,pt)*(dT_dt(elem,pt) + ux(elem,pt)*dT_dx(elem,pt)) 
               - (dp0dt(0) + source_T(elem,pt))/cp(elem,pt);
-            EvalT Sx = tau*strongres*rho(elem,pt)*ux(elem,pt)*wts(elem,pt);
+            // Scaled by cp/cp_ref like the Galerkin terms
+            EvalT cpd = local_cp ? cp(elem,pt) : EvalT(cpref);
+            EvalT cpr = cp(elem,pt)/cpd;
+            EvalT Sx = cpr*tau*strongres*rho(elem,pt)*ux(elem,pt)*wts(elem,pt);
             for( size_type dof=0; dof<basis.extent(1); dof++ ) {
               res(elem,off(dof)) += Sx*basis_grad(elem,dof,pt,0);
             }
@@ -506,8 +567,8 @@ void VDNS<EvalT>::volumeResidual() {
       /////////////////////////////
       // energy equation
       /////////////////////////////
-      // (w,rho dT/dt) + (w,rho [u_1 dT/dx_1 + u_2 dT/dx_2]) + (dw/dx_1,lambda/cp dT/dx_1)
-      // + (dw/dx_2,lambda/cp dT/dx_2) - (w,1/cp[dp0/dt + Q])
+      // (w,rho cp/cp_ref [dT/dt + u_1 dT/dx_1 + u_2 dT/dx_2]) + (dw/dx_1,lambda/cp_ref dT/dx_1)
+      // + (dw/dx_2,lambda/cp_ref dT/dx_2) - (w,1/cp_ref[dp0/dt + Q])
       int T_basis = wkset->usebasis[T_num];
       auto basis = wkset->basis[T_basis];
       auto basis_grad = wkset->basis_grad[T_basis];
@@ -518,15 +579,20 @@ void VDNS<EvalT>::volumeResidual() {
       auto ux = wkset->getSolutionField("ux");
       auto uy = wkset->getSolutionField("uy");
       auto off = subview(wkset->offsets,T_num,ALL());
+      bool local_cp = wkset->fully_explicit;
+      ScalarT cpref = cp_ref;
  
       parallel_for("VDNS T volume resid",
                    RangePolicy<AssemblyExec>(0,wkset->numElem),
                    MRHYDE_LAMBDA (const int elem ) {
         for (size_type pt=0; pt<basis.extent(2); pt++ ) {
-          EvalT F = rho(elem,pt)*(dT_dt(elem,pt) + ux(elem,pt)*dT_dx(elem,pt) + uy(elem,pt)*dT_dy(elem,pt))*wts(elem,pt);
-          F -= (dp0dt(0) + source_T(elem,pt))/cp(elem,pt)*wts(elem,pt);
-          EvalT Fx = lambda(elem,pt)/cp(elem,pt)*dT_dx(elem,pt)*wts(elem,pt);
-          EvalT Fy = lambda(elem,pt)/cp(elem,pt)*dT_dy(elem,pt)*wts(elem,pt);
+          // Divide by the constant cp_ref; the explicit mass cannot carry cp, so that path keeps the local cp
+          EvalT cpd = local_cp ? cp(elem,pt) : EvalT(cpref);
+          EvalT cpr = cp(elem,pt)/cpd;
+          EvalT F = cpr*rho(elem,pt)*(dT_dt(elem,pt) + ux(elem,pt)*dT_dx(elem,pt) + uy(elem,pt)*dT_dy(elem,pt))*wts(elem,pt);
+          F -= (dp0dt(0) + source_T(elem,pt))/cpd*wts(elem,pt);
+          EvalT Fx = lambda(elem,pt)/cpd*dT_dx(elem,pt)*wts(elem,pt);
+          EvalT Fy = lambda(elem,pt)/cpd*dT_dy(elem,pt)*wts(elem,pt);
           for( size_type dof=0; dof<basis.extent(1); dof++ ) {
             res(elem,off(dof)) += F*basis(elem,dof,pt,0) + Fx*basis_grad(elem,dof,pt,0) + Fy*basis_grad(elem,dof,pt,1);
           }
@@ -549,8 +615,11 @@ void VDNS<EvalT>::volumeResidual() {
             // TODO CHECK THIS, UNITS ETC.
             EvalT strongres = rho(elem,pt)*(dT_dt(elem,pt) + ux(elem,pt)*dT_dx(elem,pt) 
                 + uy(elem,pt)*dT_dy(elem,pt)) - (dp0dt(0) + source_T(elem,pt))/cp(elem,pt);
-            EvalT Sx = tau*strongres*rho(elem,pt)*ux(elem,pt)*wts(elem,pt);
-            EvalT Sy = tau*strongres*rho(elem,pt)*uy(elem,pt)*wts(elem,pt);
+            // Scaled by cp/cp_ref like the Galerkin terms
+            EvalT cpd = local_cp ? cp(elem,pt) : EvalT(cpref);
+            EvalT cpr = cp(elem,pt)/cpd;
+            EvalT Sx = cpr*tau*strongres*rho(elem,pt)*ux(elem,pt)*wts(elem,pt);
+            EvalT Sy = cpr*tau*strongres*rho(elem,pt)*uy(elem,pt)*wts(elem,pt);
             for( size_type dof=0; dof<basis.extent(1); dof++ ) {
               res(elem,off(dof)) += Sx*basis_grad(elem,dof,pt,0) + Sy*basis_grad(elem,dof,pt,1);
             }
@@ -831,8 +900,8 @@ void VDNS<EvalT>::volumeResidual() {
       /////////////////////////////
       // energy equation
       /////////////////////////////
-      // (w,rho dT/dt) + (w,rho [u_1 dT/dx_1 + u_2 dT/dx_2 + u_3 dT/dx_3]) + (dw/dx_1,lambda/cp dT/dx_1)
-      // + (dw/dx_2,lambda/cp dT/dx_2) + (dw/dx_3,lambda/cp dT/dx_3) - (w,1/cp[dp0/dt + Q])
+      // (w,rho cp/cp_ref [dT/dt + u_1 dT/dx_1 + u_2 dT/dx_2 + u_3 dT/dx_3]) + (dw/dx_1,lambda/cp_ref dT/dx_1)
+      // + (dw/dx_2,lambda/cp_ref dT/dx_2) + (dw/dx_3,lambda/cp_ref dT/dx_3) - (w,1/cp_ref[dp0/dt + Q])
       int T_basis = wkset->usebasis[T_num];
       auto basis = wkset->basis[T_basis];
       auto basis_grad = wkset->basis_grad[T_basis];
@@ -845,16 +914,21 @@ void VDNS<EvalT>::volumeResidual() {
       auto uy = wkset->getSolutionField("uy");
       auto uz = wkset->getSolutionField("uz");
       auto off = subview(wkset->offsets,T_num,ALL());
+      bool local_cp = wkset->fully_explicit;
+      ScalarT cpref = cp_ref;
  
       parallel_for("VDNS T volume resid",
                    RangePolicy<AssemblyExec>(0,wkset->numElem),
                    MRHYDE_LAMBDA (const int elem ) {
         for (size_type pt=0; pt<basis.extent(2); pt++ ) {
-          EvalT F = rho(elem,pt)*(dT_dt(elem,pt) + ux(elem,pt)*dT_dx(elem,pt) + uy(elem,pt)*dT_dy(elem,pt) + uz(elem,pt)*dT_dz(elem,pt))*wts(elem,pt);
-          F -= (dp0dt(0) + source_T(elem,pt))/cp(elem,pt)*wts(elem,pt);
-          EvalT Fx = lambda(elem,pt)/cp(elem,pt)*dT_dx(elem,pt)*wts(elem,pt);
-          EvalT Fy = lambda(elem,pt)/cp(elem,pt)*dT_dy(elem,pt)*wts(elem,pt);
-          EvalT Fz = lambda(elem,pt)/cp(elem,pt)*dT_dz(elem,pt)*wts(elem,pt);
+          // Divide by the constant cp_ref; the explicit mass cannot carry cp, so that path keeps the local cp
+          EvalT cpd = local_cp ? cp(elem,pt) : EvalT(cpref);
+          EvalT cpr = cp(elem,pt)/cpd;
+          EvalT F = cpr*rho(elem,pt)*(dT_dt(elem,pt) + ux(elem,pt)*dT_dx(elem,pt) + uy(elem,pt)*dT_dy(elem,pt) + uz(elem,pt)*dT_dz(elem,pt))*wts(elem,pt);
+          F -= (dp0dt(0) + source_T(elem,pt))/cpd*wts(elem,pt);
+          EvalT Fx = lambda(elem,pt)/cpd*dT_dx(elem,pt)*wts(elem,pt);
+          EvalT Fy = lambda(elem,pt)/cpd*dT_dy(elem,pt)*wts(elem,pt);
+          EvalT Fz = lambda(elem,pt)/cpd*dT_dz(elem,pt)*wts(elem,pt);
           for( size_type dof=0; dof<basis.extent(1); dof++ ) {
             res(elem,off(dof)) += F*basis(elem,dof,pt,0) + Fx*basis_grad(elem,dof,pt,0) + Fy*basis_grad(elem,dof,pt,1) + Fz*basis_grad(elem,dof,pt,2);
           }
@@ -877,9 +951,12 @@ void VDNS<EvalT>::volumeResidual() {
             // TODO CHECK THIS, UNITS ETC.
             EvalT strongres = rho(elem,pt)*(dT_dt(elem,pt) + ux(elem,pt)*dT_dx(elem,pt) 
                 + uy(elem,pt)*dT_dy(elem,pt) + uz(elem,pt)*dT_dz(elem,pt)) - (dp0dt(0) + source_T(elem,pt))/cp(elem,pt);
-            EvalT Sx = tau*strongres*rho(elem,pt)*ux(elem,pt)*wts(elem,pt);
-            EvalT Sy = tau*strongres*rho(elem,pt)*uy(elem,pt)*wts(elem,pt);
-            EvalT Sz = tau*strongres*rho(elem,pt)*uz(elem,pt)*wts(elem,pt);
+            // Scaled by cp/cp_ref like the Galerkin terms
+            EvalT cpd = local_cp ? cp(elem,pt) : EvalT(cpref);
+            EvalT cpr = cp(elem,pt)/cpd;
+            EvalT Sx = cpr*tau*strongres*rho(elem,pt)*ux(elem,pt)*wts(elem,pt);
+            EvalT Sy = cpr*tau*strongres*rho(elem,pt)*uy(elem,pt)*wts(elem,pt);
+            EvalT Sz = cpr*tau*strongres*rho(elem,pt)*uz(elem,pt)*wts(elem,pt);
             for( size_type dof=0; dof<basis.extent(1); dof++ ) {
               res(elem,off(dof)) += Sx*basis_grad(elem,dof,pt,0) + Sy*basis_grad(elem,dof,pt,1) + Sz*basis_grad(elem,dof,pt,2);
             }
@@ -996,7 +1073,7 @@ void VDNS<EvalT>::boundaryResidual() {
     // -p n_\alpha + [du_\alpha/dx_j n_j + du_j/dx_\alpha n_j] -- a traction BC
     //
     // For energy equation, the source should be 
-    // \lambda/cp dT/dx_j n_j 
+    // \lambda/cp_ref dT/dx_j n_j 
 
     if (ux_sidetype == "Neumann") {
       neusource_ux = functionManager->evaluate("Neumann ux " + wkset->sidename,"side ip");
@@ -1045,7 +1122,7 @@ void VDNS<EvalT>::boundaryResidual() {
 
     {
       // Energy equation
-      // -(w,lambda/cp dT/dx_1 n_1)
+      // -(w,lambda/cp_ref dT/dx_1 n_1)
       int T_basis = wkset->usebasis[T_num];
       auto basis = wkset->basis_side[T_basis];
       auto off = subview(wkset->offsets,T_num,ALL());
@@ -1111,7 +1188,7 @@ void VDNS<EvalT>::boundaryResidual() {
 
     {
       // Energy equation
-      // -(w,lambda/cp [dT/dx_1 n_1 + dT/dx_2 n_2])
+      // -(w,lambda/cp_ref [dT/dx_1 n_1 + dT/dx_2 n_2])
       int T_basis = wkset->usebasis[T_num];
       auto basis = wkset->basis_side[T_basis];
       auto off = subview(wkset->offsets,T_num,ALL());
@@ -1201,7 +1278,7 @@ void VDNS<EvalT>::boundaryResidual() {
 
     {
       // Energy equation
-      // -(w,lambda/cp [dT/dx_1 n_1 + dT/dx_2 n_2 + dT/dx_3 n_3])
+      // -(w,lambda/cp_ref [dT/dx_1 n_1 + dT/dx_2 n_2 + dT/dx_3 n_3])
       int T_basis = wkset->usebasis[T_num];
       auto basis = wkset->basis_side[T_basis];
       auto off = subview(wkset->offsets,T_num,ALL());
@@ -1316,6 +1393,13 @@ void VDNS<EvalT>::setWorkset(Teuchos::RCP<Workset<EvalT> > & wkset_) {
     }
     // add storage for them in the workset
     IQ_start = wkset->addIntegratedQuantities(nIQs);
+  }
+  
+  // The fully explicit path divides by the local cp and never reads cp_ref
+  if (!wkset->fully_explicit) {
+    const auto & shared = referenceCp();
+    TEUCHOS_TEST_FOR_EXCEPTION(!shared.error.empty(), std::runtime_error, shared.error);
+    cp_ref = shared.value;
   }
 
 }
