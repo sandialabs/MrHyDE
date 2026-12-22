@@ -9,6 +9,20 @@
 #include "maxwell_control.hpp"
 using namespace MrHyDE;
 
+namespace {
+  // One divisor for every block, or the local division returns at block faces. defineFunctions fills this
+  // for every block on every rank, so a conflict is seen on all ranks even when a rank owns only one block.
+  struct ReferencePermittivity {
+    bool set = false;
+    ScalarT value = 1.0;
+    string source, error;
+  };
+  ReferencePermittivity & referencePermittivity() {
+    static ReferencePermittivity shared;
+    return shared;
+  }
+}
+
 template<class EvalT>
 maxwell_control<EvalT>::maxwell_control(Teuchos::ParameterList & settings, const int & dimension_)
 : PhysicsBase<EvalT>(settings, dimension_)
@@ -51,6 +65,10 @@ maxwell_control<EvalT>::maxwell_control(Teuchos::ParameterList & settings, const
   }
     
   useLeapFrog = settings.get<bool>("use leap frog",false);
+  have_eps_ref = settings.isParameter("reference permittivity");
+  if (have_eps_ref) {
+    eps_ref = settings.get<double>("reference permittivity");
+  }
 }
 
 // ========================================================================================
@@ -72,6 +90,44 @@ void maxwell_control<EvalT>::defineFunctions(Teuchos::ParameterList & fs,
   functionManager->addFunction("refractive index",fs.get<string>("refractive index","1.0"),"ip");
   functionManager->addFunction("epsilon",fs.get<string>("permittivity","1.0"),"ip");
   functionManager->addFunction("sigma",fs.get<string>("conductivity","0.0"),"ip");
+  functionManager->addFunction("mu",fs.get<string>("permeability","1.0"),"side ip");
+  functionManager->addFunction("epsilon",fs.get<string>("permittivity","1.0"),"side ip");
+  functionManager->addFunction("refractive index",fs.get<string>("refractive index","1.0"),"side ip");
+  eps_expr = fs.get<string>("permittivity","1.0");
+  
+  if (spaceDim == 3 && include_Eeqn) {
+    auto & shared = referencePermittivity();
+    ScalarT value = eps_ref;
+    string source = "'reference permittivity'";
+    bool parsed = true;
+    if (!have_eps_ref) {
+      string expr = eps_expr;
+      expr.erase(std::remove(expr.begin(), expr.end(), ' '), expr.end());
+      size_t len = 0;
+      try {
+        value = std::stod(expr, &len);
+      }
+      catch (const std::exception &) {
+        len = 0;
+      }
+      source = "permittivity '" + eps_expr + "'";
+      parsed = (len > 0 && len == expr.size());
+      if (!parsed && shared.error.empty()) {
+        shared.error = "maxwell_control: " + source + " is not a plain number. Set 'reference permittivity' under Physics to a constant, such as the background permittivity.";
+      }
+    }
+    if (parsed && !shared.set) {
+      shared.set = true;
+      shared.value = value;
+      shared.source = source;
+    }
+    else if (parsed && value != shared.value && shared.error.empty()) {
+      std::ostringstream msg;
+      msg << "maxwell_control: blocks use different reference permittivities (" << shared.value << " from " << shared.source
+          << ", " << value << " from " << source << "). Set one 'reference permittivity' under Physics.";
+      shared.error = msg.str();
+    }
+  }
   
 }
 
@@ -274,7 +330,7 @@ void maxwell_control<EvalT>::volumeResidual() {
     }
     else if (spaceDim == 3) {
       // (eps*dE/dt,V) - (1/mu B, curl V) + (sigma E,V) = -(current + ctrl_current,V)
-      // Rewritten as: (dEdt + (1/eps)*sigma E + (1/eps)*current, V) - (1/eps)*(1/mu B + (1/eps)*ctrl_current, curl V) = 0
+      // Rewritten as: ((eps/eps_ref)*dEdt + (1/eps_ref)*(sigma E + current), V) - (1/eps_ref)*(1/mu B - ctrl_current, curl V) = 0
       
       if (!useLeapFrog || stage == 1) {
         auto basis = wkset->basis[E_basis];
@@ -291,15 +347,19 @@ void maxwell_control<EvalT>::volumeResidual() {
         auto off = subview(wkset->offsets, Enum, ALL());
         auto wts = wkset->wts;
         auto res = wkset->res;
+        bool local_eps = wkset->fully_explicit;
+        ScalarT eref = eps_ref;
       
         parallel_for("Maxwells E volume resid",
                      RangePolicy<AssemblyExec>(0,wkset->numElem),
                      MRHYDE_LAMBDA (const int elem ) {
           for (size_type pt=0; pt<basis.extent(2); pt++ ) {
-            EvalT eps = epsilon(elem,pt);
-            EvalT f0 = (rindex(elem,pt)*rindex(elem,pt)*dEx_dt(elem,pt) + 1.0/eps*(sigma(elem,pt)*Ex(elem,pt) + current_x(elem,pt)))*wts(elem,pt);
-            EvalT f1 = (rindex(elem,pt)*rindex(elem,pt)*dEy_dt(elem,pt) + 1.0/eps*(sigma(elem,pt)*Ey(elem,pt) + current_y(elem,pt)))*wts(elem,pt);
-            EvalT f2 = (rindex(elem,pt)*rindex(elem,pt)*dEz_dt(elem,pt) + 1.0/eps*(sigma(elem,pt)*Ez(elem,pt) + current_z(elem,pt)))*wts(elem,pt);
+            // Divide by the constant eps_ref; the explicit mass cannot carry eps, so that path keeps the local eps
+            EvalT eps = local_eps ? epsilon(elem,pt) : EvalT(eref);
+            EvalT epsr = epsilon(elem,pt)/eps;
+            EvalT f0 = (epsr*rindex(elem,pt)*rindex(elem,pt)*dEx_dt(elem,pt) + 1.0/eps*(sigma(elem,pt)*Ex(elem,pt) + current_x(elem,pt)))*wts(elem,pt);
+            EvalT f1 = (epsr*rindex(elem,pt)*rindex(elem,pt)*dEy_dt(elem,pt) + 1.0/eps*(sigma(elem,pt)*Ey(elem,pt) + current_y(elem,pt)))*wts(elem,pt);
+            EvalT f2 = (epsr*rindex(elem,pt)*rindex(elem,pt)*dEz_dt(elem,pt) + 1.0/eps*(sigma(elem,pt)*Ez(elem,pt) + current_z(elem,pt)))*wts(elem,pt);
             
             EvalT c0 = 1.0/eps*(ctrl_current_x(elem,pt) - 1.0/mu(elem,pt)*Bx(elem,pt))*wts(elem,pt);
             EvalT c1 = 1.0/eps*(ctrl_current_y(elem,pt) - 1.0/mu(elem,pt)*By(elem,pt))*wts(elem,pt);
@@ -349,31 +409,43 @@ void maxwell_control<EvalT>::boundaryResidual() {
     
   }
   else if (spaceDim == 3) {
-    View_Sc2 nx, ny, nz;
-    nx = wkset->getScalarField("n[x]");
-    ny = wkset->getScalarField("n[y]");
-    nz = wkset->getScalarField("n[z]");
-    auto Ex = wkset->getSolutionField("E[x]");
-    auto Ey = wkset->getSolutionField("E[y]");
-    auto Ez = wkset->getSolutionField("E[z]");
-    auto off = subview(wkset->offsets, Enum, ALL());
-    auto basis = wkset->basis_side[wkset->usebasis[Enum]];
     
-    double gamma = -0.9944;
-    if (bcs(Bnum,cside) == "Neumann") { // Really ABC
-      // Contributes -<nxnxE,V> along boundary in B equation
+    if (include_Eeqn && bcs(Bnum,cside) == "Neumann") { // Really ABC
+      // Contributes -<kappa nxnxE,V> to the E equation with maxwell's matched kappa; B's Neumann condition switches it on
+      
+      Vista<EvalT> mu, epsilon, rindex;
+      View_Sc2 nx, ny, nz;
+      nx = wkset->getScalarField("n[x]");
+      ny = wkset->getScalarField("n[y]");
+      nz = wkset->getScalarField("n[z]");
+      auto Ex = wkset->getSolutionField("E[x]");
+      auto Ey = wkset->getSolutionField("E[y]");
+      auto Ez = wkset->getSolutionField("E[z]");
+      {
+        Teuchos::TimeMonitor funceval(*boundaryResidualFunc);
+        mu = functionManager->evaluate("mu","side ip");
+        epsilon = functionManager->evaluate("epsilon","side ip");
+        rindex = functionManager->evaluate("refractive index","side ip");
+      }
+      
+      auto off = subview(wkset->offsets, Enum, ALL());
+      auto basis = wkset->basis_side[wkset->usebasis[Enum]];
+      bool local_eps = wkset->fully_explicit;
+      ScalarT eref = eps_ref;
       
       parallel_for("maxwell bndry resid ABC",
                    RangePolicy<AssemblyExec>(0,wkset->numElem),
                    MRHYDE_LAMBDA (const int elem ) {
     
         for (size_type pt=0; pt<basis.extent(2); pt++ ) {
+          EvalT eps = local_eps ? epsilon(elem,pt) : EvalT(eref);
+          EvalT kappa = rindex(elem,pt)/std::sqrt(epsilon(elem,pt)*mu(elem,pt))*(epsilon(elem,pt)/eps);
           EvalT nce_x = ny(elem,pt)*Ez(elem,pt) - nz(elem,pt)*Ey(elem,pt);
           EvalT nce_y = nz(elem,pt)*Ex(elem,pt) - nx(elem,pt)*Ez(elem,pt);
           EvalT nce_z = nx(elem,pt)*Ey(elem,pt) - ny(elem,pt)*Ex(elem,pt);
-          EvalT c0 = -(1.0+gamma)*(ny(elem,pt)*nce_z - nz(elem,pt)*nce_y)*wts(elem,pt);
-          EvalT c1 = -(1.0+gamma)*(nz(elem,pt)*nce_x - nx(elem,pt)*nce_z)*wts(elem,pt);
-          EvalT c2 = -(1.0+gamma)*(nx(elem,pt)*nce_y - ny(elem,pt)*nce_x)*wts(elem,pt);
+          EvalT c0 = -kappa*(ny(elem,pt)*nce_z - nz(elem,pt)*nce_y)*wts(elem,pt);
+          EvalT c1 = -kappa*(nz(elem,pt)*nce_x - nx(elem,pt)*nce_z)*wts(elem,pt);
+          EvalT c2 = -kappa*(nx(elem,pt)*nce_y - ny(elem,pt)*nce_x)*wts(elem,pt);
           for (size_type dof=0; dof<basis.extent(1); dof++ ) {
             res(elem,off(dof)) += c0*basis(elem,dof,pt,0) + c1*basis(elem,dof,pt,1) + c2*basis(elem,dof,pt,2);
           }
@@ -429,6 +501,13 @@ void maxwell_control<EvalT>::setWorkset(Teuchos::RCP<Workset<EvalT> > & wkset_) 
     //  E2num = i;
     //if (varlist[i] == "B2")
     //  B2num = i;
+  }
+  
+  // The fully explicit path divides by the local eps and never reads eps_ref
+  if (spaceDim == 3 && include_Eeqn && !wkset->fully_explicit) {
+    const auto & shared = referencePermittivity();
+    TEUCHOS_TEST_FOR_EXCEPTION(!shared.error.empty(), std::runtime_error, shared.error);
+    eps_ref = shared.value;
   }
 }
 

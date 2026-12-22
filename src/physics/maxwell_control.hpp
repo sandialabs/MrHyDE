@@ -78,6 +78,9 @@ namespace MrHyDE {
     
     int Enum, Bnum, spaceDim;
     bool useLeapFrog, include_Beqn, include_Eeqn;
+    ScalarT eps_ref = 1.0;
+    bool have_eps_ref = false;
+    string eps_expr = "1.0";
     
     Teuchos::RCP<Teuchos::Time> volumeResidualFunc = Teuchos::TimeMonitor::getNewCounter("MrHyDE::maxwell_control::volumeResidual() - function evaluation");
     Teuchos::RCP<Teuchos::Time> volumeResidualFill = Teuchos::TimeMonitor::getNewCounter("MrHyDE::maxwell_control::volumeResidual() - evaluation of residual");

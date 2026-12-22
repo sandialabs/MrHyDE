@@ -9,6 +9,20 @@
 #include "maxwell.hpp"
 using namespace MrHyDE;
 
+namespace {
+  // One divisor for every block, or the local division returns at block faces. defineFunctions fills this
+  // for every block on every rank, so a conflict is seen on all ranks even when a rank owns only one block.
+  struct ReferencePermittivity {
+    bool set = false;
+    ScalarT value = 1.0;
+    string source, error;
+  };
+  ReferencePermittivity & referencePermittivity() {
+    static ReferencePermittivity shared;
+    return shared;
+  }
+}
+
 template<class EvalT>
 maxwell<EvalT>::maxwell(Teuchos::ParameterList & settings, const int & dimension_)
 : PhysicsBase<EvalT>(settings, dimension_)
@@ -51,6 +65,10 @@ maxwell<EvalT>::maxwell(Teuchos::ParameterList & settings, const int & dimension
   }
     
   useLeapFrog = settings.get<bool>("use leap frog",false);
+  have_eps_ref = settings.isParameter("reference permittivity");
+  if (have_eps_ref) {
+    eps_ref = settings.get<double>("reference permittivity");
+  }
 }
 
 // ========================================================================================
@@ -72,6 +90,41 @@ void maxwell<EvalT>::defineFunctions(Teuchos::ParameterList & fs,
   functionManager->addFunction("mu",fs.get<string>("permeability","1.0"),"side ip");
   functionManager->addFunction("epsilon",fs.get<string>("permittivity","1.0"),"side ip");
   functionManager->addFunction("refractive index",fs.get<string>("refractive index","1.0"),"side ip");
+  eps_expr = fs.get<string>("permittivity","1.0");
+  
+  if (spaceDim == 3 && include_Eeqn) {
+    auto & shared = referencePermittivity();
+    ScalarT value = eps_ref;
+    string source = "'reference permittivity'";
+    bool parsed = true;
+    if (!have_eps_ref) {
+      string expr = eps_expr;
+      expr.erase(std::remove(expr.begin(), expr.end(), ' '), expr.end());
+      size_t len = 0;
+      try {
+        value = std::stod(expr, &len);
+      }
+      catch (const std::exception &) {
+        len = 0;
+      }
+      source = "permittivity '" + eps_expr + "'";
+      parsed = (len > 0 && len == expr.size());
+      if (!parsed && shared.error.empty()) {
+        shared.error = "maxwell: " + source + " is not a plain number. Set 'reference permittivity' under Physics to a constant, such as the background permittivity.";
+      }
+    }
+    if (parsed && !shared.set) {
+      shared.set = true;
+      shared.value = value;
+      shared.source = source;
+    }
+    else if (parsed && value != shared.value && shared.error.empty()) {
+      std::ostringstream msg;
+      msg << "maxwell: blocks use different reference permittivities (" << shared.value << " from " << shared.source
+          << ", " << value << " from " << source << "). Set one 'reference permittivity' under Physics.";
+      shared.error = msg.str();
+    }
+  }
   
 }
 
@@ -284,15 +337,19 @@ void maxwell<EvalT>::volumeResidual() {
         auto off = subview(wkset->offsets, Enum, ALL());
         auto wts = wkset->wts;
         auto res = wkset->res;
+        bool local_eps = wkset->fully_explicit;
+        ScalarT eref = eps_ref;
       
         parallel_for("Maxwells E volume resid",
                      RangePolicy<AssemblyExec>(0,wkset->numElem),
                      MRHYDE_LAMBDA (const int elem ) {
           for (size_type pt=0; pt<basis.extent(2); pt++ ) {
-            EvalT eps = epsilon(elem,pt);
-            EvalT f0 = (rindex(elem,pt)*rindex(elem,pt)*dEx_dt(elem,pt) + 1.0/eps*(sigma(elem,pt)*Ex(elem,pt) + current_x(elem,pt)))*wts(elem,pt);
-            EvalT f1 = (rindex(elem,pt)*rindex(elem,pt)*dEy_dt(elem,pt) + 1.0/eps*(sigma(elem,pt)*Ey(elem,pt) + current_y(elem,pt)))*wts(elem,pt);
-            EvalT f2 = (rindex(elem,pt)*rindex(elem,pt)*dEz_dt(elem,pt) + 1.0/eps*(sigma(elem,pt)*Ez(elem,pt) + current_z(elem,pt)))*wts(elem,pt);
+            // Divide by the constant eps_ref; the explicit mass cannot carry eps, so that path keeps the local eps
+            EvalT eps = local_eps ? epsilon(elem,pt) : EvalT(eref);
+            EvalT epsr = epsilon(elem,pt)/eps;
+            EvalT f0 = (epsr*rindex(elem,pt)*rindex(elem,pt)*dEx_dt(elem,pt) + 1.0/eps*(sigma(elem,pt)*Ex(elem,pt) + current_x(elem,pt)))*wts(elem,pt);
+            EvalT f1 = (epsr*rindex(elem,pt)*rindex(elem,pt)*dEy_dt(elem,pt) + 1.0/eps*(sigma(elem,pt)*Ey(elem,pt) + current_y(elem,pt)))*wts(elem,pt);
+            EvalT f2 = (epsr*rindex(elem,pt)*rindex(elem,pt)*dEz_dt(elem,pt) + 1.0/eps*(sigma(elem,pt)*Ez(elem,pt) + current_z(elem,pt)))*wts(elem,pt);
             
             EvalT c0 = -1.0/mu(elem,pt)*1.0/eps*Bx(elem,pt)*wts(elem,pt);
             EvalT c1 = -1.0/mu(elem,pt)*1.0/eps*By(elem,pt)*wts(elem,pt);
@@ -362,13 +419,17 @@ void maxwell<EvalT>::boundaryResidual() {
       
       auto off = subview(wkset->offsets, Enum, ALL());
       auto basis = wkset->basis_side[wkset->usebasis[Enum]];
+      bool local_eps = wkset->fully_explicit;
+      ScalarT eref = eps_ref;
       
       parallel_for("maxwell bndry resid ABC",
                    RangePolicy<AssemblyExec>(0,wkset->numElem),
                    MRHYDE_LAMBDA (const int elem ) {
     	
         for (size_type pt=0; pt<basis.extent(2); pt++ ) {
-          EvalT kappa = rindex(elem,pt)/std::sqrt(epsilon(elem,pt)*mu(elem,pt));
+          // r sqrt(eps/mu)/eps_ref, written so that eps == eps_ref reproduces r/sqrt(eps mu) exactly
+          EvalT eps = local_eps ? epsilon(elem,pt) : EvalT(eref);
+          EvalT kappa = rindex(elem,pt)/std::sqrt(epsilon(elem,pt)*mu(elem,pt))*(epsilon(elem,pt)/eps);
           EvalT nce_x = ny(elem,pt)*Ez(elem,pt) - nz(elem,pt)*Ey(elem,pt);
           EvalT nce_y = nz(elem,pt)*Ex(elem,pt) - nx(elem,pt)*Ez(elem,pt);
           EvalT nce_z = nx(elem,pt)*Ey(elem,pt) - ny(elem,pt)*Ex(elem,pt);
@@ -430,6 +491,13 @@ void maxwell<EvalT>::setWorkset(Teuchos::RCP<Workset<EvalT> > & wkset_) {
     //  E2num = i;
     //if (varlist[i] == "B2")
     //  B2num = i;
+  }
+  
+  // The fully explicit path divides by the local eps and never reads eps_ref
+  if (spaceDim == 3 && include_Eeqn && !wkset->fully_explicit) {
+    const auto & shared = referencePermittivity();
+    TEUCHOS_TEST_FOR_EXCEPTION(!shared.error.empty(), std::runtime_error, shared.error);
+    eps_ref = shared.value;
   }
 }
 
