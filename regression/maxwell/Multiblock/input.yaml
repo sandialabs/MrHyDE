@@ -6,6 +6,7 @@ ANONYMOUS:
   Mesh input file: input_mesh.yaml
   Physics: 
     modules: maxwell
+    reference permittivity: 1.0   # constant divisor of the 3D E equation
     assemble boundary terms: false
   Discretization:
     order:

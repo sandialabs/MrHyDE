@@ -8,6 +8,7 @@ ANONYMOUS:
     eblock-0_0_0:
       modules: maxwell
       assemble boundary terms: false
+      reference permittivity: 1.0e-11   # constant divisor of the 3D E equation
     Initial conditions:
       scalar data: true
       eblock-0_0_0:

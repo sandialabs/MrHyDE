@@ -1,0 +1,82 @@
+%YAML 1.1
+---
+# eps and mu both double at x = 0.7, so the impedance is unchanged and nothing reflects;
+# the right ABC sits where eps differs from the reference permittivity.
+ANONYMOUS:
+  debug level: 0
+  verbosity: 0
+  Mesh:
+    dimension: 3
+    shape: hex
+    xmin: 0.0
+    xmax: 0.84
+    ymin: 0.0
+    ymax: 0.05
+    zmin: 0.0
+    zmax: 0.05
+    NX: 126
+    NY: 2
+    NZ: 2
+  Physics:
+    modules: maxwell
+    reference permittivity: 1.0   # constant divisor of the 3D E equation
+    Initial conditions:
+      'E[x]': '0.0'
+      'E[y]': 'exp(-((x-0.35)/0.1)^2)'
+      'E[z]': '0.0'
+      'B[x]': '0.0'
+      'B[y]': '0.0'
+      'B[z]': 'exp(-((x-0.35)/0.1)^2)'
+    # PEC on the y-faces; the z-faces keep the natural n x H = 0, so the plane wave is exact
+    Dirichlet conditions:
+      Ex:
+        top: '0.0'
+        bottom: '0.0'
+      Ey:
+        top: '0.0'
+        bottom: '0.0'
+      Ez:
+        top: '0.0'
+        bottom: '0.0'
+    # an E Neumann condition is maxwell's absorbing boundary
+    Neumann conditions:
+      E:
+        left: '0.0'
+        right: '0.0'
+  Discretization:
+    order:
+      E: 1
+      B: 1
+    quadrature: 2
+    side quadrature: 2
+  Functions:
+    permittivity: '1.0 + 1.0*(x>0.7)'
+    permeability: '1.0 + 1.0*(x>0.7)'
+  Solver:
+    solver: 'transient'
+    transient BDF order: 1
+    transient Butcher tableau: DIRK-1,2
+    workset size: 100
+    nonlinear TOL: 1.0e-10
+    linear TOL: 1.0e-12
+    max nonlinear iters: 1
+    max linear iters: 200
+    final time: 1.0
+    number of steps: 150
+    initial type: 'L2-projection'
+    use direct solver: true
+    strict linear solve: true
+    allow backtracking: false
+  Analysis:
+    analysis type: forward
+  Postprocess:
+    write solution: false
+    compute errors: true
+    True solutions:
+      'E[x]': '0.0'
+      'E[y]': 'exp(-((x-t-0.35)/0.1)^2)*(x<0.7) + exp(-((0.35-t+2.0*(x-0.7))/0.1)^2)*(x>0.7)'
+      'E[z]': '0.0'
+      'B[x]': '0.0'
+      'B[y]': '0.0'
+      'B[z]': 'exp(-((x-t-0.35)/0.1)^2)*(x<0.7) + 2.0*exp(-((0.35-t+2.0*(x-0.7))/0.1)^2)*(x>0.7)'
+...

@@ -103,6 +103,17 @@ def error_norms(lines):
     return out
 
 
+def error_norms_total(lines):
+    """{var: [(time, L2 error over all blocks), ...]}; a multi-block run prints one line per block."""
+    out = {}
+    for var, rows in error_norms(lines).items():
+        total = {}
+        for t, e in rows:
+            total[t] = total.get(t, 0.0) + e * e
+        out[var] = [(t, math.sqrt(s)) for t, s in sorted(total.items())]
+    return out
+
+
 def timer_calls(lines, label):
     """Calls to the TimeMonitor timer 'label' (first column), or None."""
     for line in lines:

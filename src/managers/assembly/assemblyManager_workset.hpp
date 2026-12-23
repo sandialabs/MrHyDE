@@ -42,6 +42,8 @@ void AssemblyManager<Node>::createWorkset() {
         }
       }
 
+      bool fully_explicit = settings->sublist("Solver").get<bool>("fully explicit",false);
+
       // ScalarT workset, always active unless no elements on proc
       wkset.push_back(Teuchos::rcp( new Workset<ScalarT>(info, numVars, isTransient,
                                                          disc->basis_types[block],
@@ -55,9 +57,9 @@ void AssemblyManager<Node>::createWorkset() {
       wkset[block]->blockname = blocknames[block];
       wkset[block]->set_var_bcs = bcs;
       wkset[block]->var_bcs = bcs[0];
+      wkset[block]->fully_explicit = fully_explicit;
 
 #ifndef MrHyDE_NO_AD
-      bool fully_explicit = settings->sublist("Solver").get<bool>("fully explicit",false);
       string analysis_type = settings->sublist("Analysis").get<string>("analysis type","forward");
       bool requires_AD = true;
       if (fully_explicit && (analysis_type == "forward" || analysis_type == "dry-run")) {
@@ -80,6 +82,7 @@ void AssemblyManager<Node>::createWorkset() {
         wkset_AD2[block]->blockname = blocknames[block];
         wkset_AD2[block]->set_var_bcs = bcs;
         wkset_AD2[block]->var_bcs = bcs[0];
+        wkset_AD2[block]->fully_explicit = fully_explicit;
         found = true;
       }
       else {
@@ -100,6 +103,7 @@ void AssemblyManager<Node>::createWorkset() {
         wkset_AD4[block]->blockname = blocknames[block];
         wkset_AD4[block]->set_var_bcs = bcs;
         wkset_AD4[block]->var_bcs = bcs[0];
+        wkset_AD4[block]->fully_explicit = fully_explicit;
         found = true;
       }
       else {
@@ -120,6 +124,7 @@ void AssemblyManager<Node>::createWorkset() {
         wkset_AD8[block]->blockname = blocknames[block];
         wkset_AD8[block]->set_var_bcs = bcs;
         wkset_AD8[block]->var_bcs = bcs[0];
+        wkset_AD8[block]->fully_explicit = fully_explicit;
         found = true;
       }
       else {
@@ -140,6 +145,7 @@ void AssemblyManager<Node>::createWorkset() {
         wkset_AD16[block]->blockname = blocknames[block];
         wkset_AD16[block]->set_var_bcs = bcs;
         wkset_AD16[block]->var_bcs = bcs[0];
+        wkset_AD16[block]->fully_explicit = fully_explicit;
         found = true;
       }
       else {
@@ -160,6 +166,7 @@ void AssemblyManager<Node>::createWorkset() {
         wkset_AD18[block]->blockname = blocknames[block];
         wkset_AD18[block]->set_var_bcs = bcs;
         wkset_AD18[block]->var_bcs = bcs[0];
+        wkset_AD18[block]->fully_explicit = fully_explicit;
         found = true;
       }
       else {
@@ -180,6 +187,7 @@ void AssemblyManager<Node>::createWorkset() {
         wkset_AD24[block]->blockname = blocknames[block];
         wkset_AD24[block]->set_var_bcs = bcs;
         wkset_AD24[block]->var_bcs = bcs[0];
+        wkset_AD24[block]->fully_explicit = fully_explicit;
         found = true;
       }
       else {
@@ -200,6 +208,7 @@ void AssemblyManager<Node>::createWorkset() {
         wkset_AD32[block]->blockname = blocknames[block];
         wkset_AD32[block]->set_var_bcs = bcs;
         wkset_AD32[block]->var_bcs = bcs[0];
+        wkset_AD32[block]->fully_explicit = fully_explicit;
         found = true;
       }
       else {
@@ -220,6 +229,7 @@ void AssemblyManager<Node>::createWorkset() {
         wkset_AD[block]->blockname = blocknames[block];
         wkset_AD[block]->set_var_bcs = bcs;
         wkset_AD[block]->var_bcs = bcs[0];
+        wkset_AD[block]->fully_explicit = fully_explicit;
         
       }
       else {

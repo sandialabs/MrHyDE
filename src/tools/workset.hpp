@@ -495,6 +495,7 @@ namespace MrHyDE {
     // Used by physics modules to determine the proper contribution to the boundary residual
     
     bool isAdjoint, onlyTransient, isTransient, only_scalar=false;
+    bool fully_explicit = false;
     bool isInitialized, usebcs, isOnSide, isOnPoint;
     topo_RCP celltopo, phase_celltopo;
     size_t numsides, numip, phase_numip, numsideip, numScalarParams, numDiscParams, maxRes, maxTeamSize, current_set, numSets;

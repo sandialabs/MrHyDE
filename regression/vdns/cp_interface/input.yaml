@@ -1,0 +1,68 @@
+%YAML 1.1
+---
+# Steady conduction through two layers with lambda = 1 and cp = 1 then 4 at x = 1. cp drops out at
+# steady state, so T is the straight line between the end values, which linear elements reproduce exactly.
+ANONYMOUS:
+  verbosity: 0
+  debug level: 0
+  Mesh:
+    dimension: 1
+    element type: interval
+    xmin: 0.0
+    xmax: 2.0
+    NX: 20
+    blocknames: eblock-0
+  Physics:
+    modules: VDNS
+    usePSPG: true
+    reference cp: 1.0   # constant divisor of the energy equation
+    Dirichlet conditions:
+      scalar data: false
+      ux:
+        left: '0.0'
+        right: '0.0'
+      T:
+        left: '2.0'
+        right: '1.0'
+      pr:
+        left: '0.0'
+    Initial conditions:
+      scalar data: false
+      ux: '0.0'
+      pr: '0.0'
+      T: '2.0 - 0.5*x'
+  Discretization:
+    order:
+      ux: 1
+      pr: 1
+      T: 1
+    quadrature: 2
+  Solver:
+    solver: steady-state
+    use direct solver: true
+    nonlinear TOL: 1.0e-12
+    max nonlinear iters: 10
+  Analysis:
+    analysis type: forward
+  Postprocess:
+    write solution: false
+    compute errors: true
+    True solutions:
+      ux: '0.0'
+      pr: '0.0'
+      T: '2.0 - 0.5*x'
+  Functions:
+    rho: '1.0'
+    mu: '1.0'
+    lambda: '1.0'
+    cp: '1.0 + 3.0*(x>1.0)'
+  Parameters:
+    p0:
+      type: scalar
+      value: 1.0
+      usage: inactive
+    dp0dt:
+      type: scalar
+      value: 0.0
+      usage: inactive
+...
